@@ -39,7 +39,13 @@ from homeassistant.helpers.typing import ConfigType
 from homeassistant.setup import async_when_setup
 from homeassistant.util import dt as dt_util
 
-from .planner import Settings, next_event
+from .planner import (
+    Settings,
+    cycle_timeline,
+    is_off_deadline,
+    next_event,
+    windows_conflict,
+)
 
 DOMAIN = "light_ramps"
 CONF_SETTINGS = "settings"
@@ -284,6 +290,17 @@ class _Schedule:
                     minimum, min(maximum, data[ATTR_COLOR_TEMP_KELVIN])
                 )
         service = SERVICE_TURN_OFF if payload is None else SERVICE_TURN_ON
+        if payload is not None:
+            # A forward clock jump can collapse two separate wall-clock
+            # windows' boundaries onto the same instant. Final off wins on
+            # the shared members, independent of which timer fires first.
+            local = command.scheduled.astimezone(self._zone)
+            for entry in self.hass.config_entries.async_entries(DOMAIN):
+                if entry.state is not ConfigEntryState.LOADED:
+                    continue
+                peer = entry.runtime_data
+                if peer is not self and is_off_deadline(peer.settings, local):
+                    targets.difference_update(_light_members(self.hass, peer.target))
 
         async def send(target: str) -> None:
             if not self._can_dispatch(command):
@@ -373,14 +390,23 @@ async def async_unload_entry(hass: HomeAssistant, entry: LightRampsEntry) -> boo
 
 
 @callback
-def _record(hass: HomeAssistant, entry: LightRampsEntry) -> dict[str, Any]:
-    settings = Settings.from_dict(entry.data[CONF_SETTINGS]).to_dict()
+def _record(
+    hass: HomeAssistant, entry: LightRampsEntry, now: datetime
+) -> dict[str, Any]:
+    profile = Settings.from_dict(entry.data[CONF_SETTINGS])
+    timeline = cycle_timeline(profile, now) if entry.disabled_by is None else None
+    active_window = None
+    if timeline is not None:
+        steps = [(round(instant.timestamp() * 1000), offset) for instant, offset in timeline]
+        active_window = {"start": steps[0][0], "end": steps[-1][0], "steps": steps}
+    settings = profile.to_dict()
     for wire, internal in _WIRE_TIME_FIELDS.items():
         settings[wire] = settings.pop(internal)
     return {
         "entry_id": entry.entry_id,
         "title": entry.title,
         "settings": settings,
+        "active_window": active_window,
         "capabilities": _capabilities(
             hass, _light_members(hass, entry.data[ATTR_ENTITY_ID])
         ).as_dict(),
@@ -394,10 +420,35 @@ def _ws_list(
     hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict
 ) -> None:
     """List all entries with current capabilities."""
+    now = dt_util.now()
     connection.send_result(
         msg["id"],
-        [_record(hass, entry) for entry in hass.config_entries.async_entries(DOMAIN)],
+        [_record(hass, entry, now) for entry in hass.config_entries.async_entries(DOMAIN)],
     )
+
+
+@callback
+def _conflicting_schedule(
+    hass: HomeAssistant, entry: LightRampsEntry, settings: Settings
+) -> LightRampsEntry | None:
+    if not settings.enabled:
+        return None
+    target = entry.data[ATTR_ENTITY_ID]
+    members = _light_members(hass, target)
+    for other in hass.config_entries.async_entries(DOMAIN):
+        if other is entry:
+            continue
+        try:
+            profile = Settings.from_dict(other.data.get(CONF_SETTINGS))
+        except ValueError:
+            # Malformed profiles cannot arm a timer.
+            continue
+        if not windows_conflict(settings, profile):
+            continue
+        other_target = other.data[ATTR_ENTITY_ID]
+        if target == other_target or members & _light_members(hass, other_target):
+            return other
+    return None
 
 
 def _color_profile(settings: Settings) -> tuple:
@@ -439,11 +490,20 @@ def _ws_save(
             raise ValueError("Use start, end and duration for schedule times")
         updates = {_WIRE_TIME_FIELDS.get(key, key): value for key, value in changes.items()}
         settings = Settings.from_dict({**entry.data[CONF_SETTINGS], **updates})
+        previous = Settings.from_dict(entry.data[CONF_SETTINGS])
     except (TypeError, ValueError) as err:
         connection.send_error(msg_id, "invalid_settings", str(err))
         return
 
-    previous = Settings.from_dict(entry.data[CONF_SETTINGS])
+    if conflict := _conflicting_schedule(hass, entry, settings):
+        connection.send_error(
+            msg_id,
+            "schedule_conflict",
+            f'This window overlaps or touches "{conflict.title}" on a shared light. '
+            "Leave a gap between enabled schedules.",
+        )
+        return
+
     color_changed = _color_profile(previous) != _color_profile(settings)
     # Disabling an existing profile must still work when a light goes offline or
     # changes capabilities. Newly edited colors must be valid even in a draft.
@@ -482,4 +542,4 @@ def _ws_save(
     )
     if updated and entry.state is ConfigEntryState.LOADED:
         entry.runtime_data.replace(settings)
-    connection.send_result(msg_id, _record(hass, entry))
+    connection.send_result(msg_id, _record(hass, entry, dt_util.now()))

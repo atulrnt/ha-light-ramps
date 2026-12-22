@@ -130,6 +130,68 @@ class CycleTests(unittest.TestCase):
                 ])
 
 
+class WindowTests(unittest.TestCase):
+    def test_conflicts_repeat_across_midnight_and_include_touching(self):
+        def profile(start, end):
+            return Settings(start_minute=start, end_minute=end, duration_minutes=0,
+                            enabled=True)
+
+        night = profile(1380, 0)
+        for other, expected in (
+            (profile(0, 60), True),
+            (profile(1, 60), False),
+            (profile(1320, 1380), True),
+            (profile(1330, 60), True),
+            (profile(1390, 1410), True),
+            (replace(night, enabled=False), False),
+        ):
+            with self.subTest(other=other):
+                self.assertEqual(planner.windows_conflict(night, other), expected)
+                self.assertEqual(planner.windows_conflict(other, night), expected)
+
+    def test_gap_clamps_start_and_empty_window_is_skipped(self):
+        zone = ZoneInfo("America/New_York")
+        now = datetime(2026, 3, 8, 1, 50, tzinfo=zone)
+        settings = Settings(start_minute=130, end_minute=240, enabled=True,
+                            duration_minutes=0)
+        self.assertEqual(planner.cycle_window(settings, now), (
+            datetime(2026, 3, 8, 7, tzinfo=UTC), datetime(2026, 3, 8, 8, tzinfo=UTC)
+        ))
+        self.assertEqual(planner.cycle_window(replace(settings, end_minute=160), now), (
+            datetime(2026, 3, 9, 6, 10, tzinfo=UTC), datetime(2026, 3, 9, 6, 40, tzinfo=UTC)
+        ))
+
+    def test_fall_repeat_can_be_inside_cycle_before_wall_start(self):
+        zone = ZoneInfo("America/New_York")
+        now = datetime(2026, 11, 1, 1, 0, tzinfo=zone, fold=1)
+        settings = Settings(start_minute=75, end_minute=150, enabled=True,
+                            duration_minutes=0)
+        self.assertEqual(planner.cycle_window(settings, now), (
+            datetime(2026, 11, 1, 5, 15, tzinfo=UTC), datetime(2026, 11, 1, 7, 30, tzinfo=UTC)
+        ))
+        self.assertEqual(planner.cycle_timeline(settings, now), [
+            (datetime(2026, 11, 1, 5, 15, tzinfo=UTC), 0),
+            (datetime(2026, 11, 1, 7, 30, tzinfo=UTC), 4500),
+        ])
+
+    def test_timeline_preserves_nominal_offsets_when_a_bound_is_in_the_gap(self):
+        zone = ZoneInfo("Europe/Paris")
+        now = datetime(2026, 3, 29, 1, 55, tzinfo=zone)
+        transition = datetime(2026, 3, 29, 1, tzinfo=UTC)
+        start_in_gap = Settings(start_minute=130, end_minute=240, enabled=True,
+                                duration_minutes=40, steps=3)
+        timeline = planner.cycle_timeline(start_in_gap, now)
+        self.assertEqual(timeline[0], (transition, 2400))
+        end_in_gap = Settings(start_minute=60, end_minute=170, enabled=True,
+                              duration_minutes=50, steps=3)
+        timeline = planner.cycle_timeline(end_in_gap, now)
+        self.assertEqual(timeline[-1], (transition, 6600))
+        self.assertEqual([offset for instant, offset in timeline if instant == transition], [6600])
+        at, payload = next_event(end_in_gap, now)
+        self.assertEqual(at.astimezone(UTC), transition)
+        self.assertIsNone(payload)
+
+
 class NextEventTests(unittest.TestCase):
     def test_disabled_and_naive_time(self):
         self.assertIsNone(next_event(Settings(), datetime(2026, 1, 1, tzinfo=UTC)))

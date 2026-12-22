@@ -1,8 +1,8 @@
 """Pure wall-clock scheduling and light service payloads for Light Ramps."""
 
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import asdict, dataclass, fields
-from datetime import datetime, time, timedelta, timezone, tzinfo
+from datetime import date, datetime, time, timedelta, timezone, tzinfo
 from fractions import Fraction
 from typing import Literal
 
@@ -184,6 +184,90 @@ def _wall_to_utc(wall: datetime, tz: tzinfo) -> datetime:
     return second
 
 
+def windows_conflict(first: Settings, second: Settings) -> bool:
+    """Check inclusive daily wall-clock intervals, including across midnight."""
+    if not first.enabled or not second.enabled:
+        return False
+    first_end = first.start_minute + first._window_minutes
+    for shift in (-_MINUTES_PER_DAY, 0, _MINUTES_PER_DAY):
+        start = second.start_minute + shift
+        if start <= first_end and first.start_minute <= start + second._window_minutes:
+            return True
+    return False
+
+
+def _cycle_start(settings: Settings, day: date) -> datetime:
+    return datetime.combine(day, time()) + timedelta(minutes=settings.start_minute)
+
+
+def _mapped_cycle(
+    events: list[tuple[float, Payload | None]], start: datetime, tz: tzinfo
+) -> Iterator[tuple[datetime, float, Payload | None]]:
+    """Map nominal wall offsets to UTC in planner order."""
+    for offset, payload in events:
+        yield _wall_to_utc(start + timedelta(seconds=offset), tz), offset, payload
+
+
+def _lit_window(
+    settings: Settings, now: datetime
+) -> tuple[datetime, datetime, datetime] | None:
+    """Find the nominal wall start and mapped UTC bounds of a lit cycle."""
+    if not settings.enabled:
+        return None
+    tz = now.tzinfo
+    if tz is None or now.utcoffset() is None:
+        raise ValueError("now must be timezone-aware")
+    now_utc = now.astimezone(_UTC)
+    duration = timedelta(minutes=settings._window_minutes)
+    day = now.date() - timedelta(days=1)
+    while True:
+        start = _cycle_start(settings, day)
+        start_utc, end_utc = _wall_to_utc(start, tz), _wall_to_utc(start + duration, tz)
+        # A cycle entirely inside a gap emits only off, never a lit window.
+        if start_utc < end_utc and now_utc < end_utc:
+            return start, start_utc, end_utc
+        day += timedelta(days=1)
+
+
+def cycle_window(settings: Settings, now: datetime) -> tuple[datetime, datetime] | None:
+    """Return the active [start, off) interval in UTC, or the next lit interval."""
+    window = _lit_window(settings, now)
+    return None if window is None else (window[1], window[2])
+
+
+def cycle_timeline(settings: Settings, now: datetime) -> list[tuple[datetime, float]] | None:
+    """Return UTC event times and nominal wall offsets for the active or next lit cycle."""
+    window = _lit_window(settings, now)
+    if window is None:
+        return None
+    tz = now.tzinfo
+    assert tz is not None
+    # Replacing a value keeps its UTC position but selects the last planned
+    # offset at that instant, just as next_event selects the last payload.
+    steps = {
+        instant: offset for instant, offset, _ in _mapped_cycle(cycle(settings), window[0], tz)
+    }
+    return list(steps.items())
+
+
+def is_off_deadline(settings: Settings, local: datetime) -> bool:
+    """Check whether an instant is the mapped final off of a daily cycle."""
+    tz = local.tzinfo
+    assert tz is not None
+    if not settings.enabled:
+        return False
+    instant = local.astimezone(_UTC)
+    # A clock jump may land the deadline on the following local calendar day.
+    return any(
+        instant == _wall_to_utc(
+            datetime.combine(local.date() - timedelta(days=offset), time())
+            + timedelta(minutes=settings.end_minute),
+            tz,
+        )
+        for offset in (0, 1)
+    )
+
+
 def next_event(settings: Settings, now: datetime) -> tuple[datetime, Payload | None] | None:
     """Find the strictly future event in now's local timezone, without replay.
 
@@ -201,9 +285,8 @@ def next_event(settings: Settings, now: datetime) -> tuple[datetime, Payload | N
     events = cycle(settings)
     selected: tuple[datetime, Payload | None] | None = None
     while True:
-        start = datetime.combine(day, time()) + timedelta(minutes=settings.start_minute)
-        for offset, payload in events:
-            instant = _wall_to_utc(start + timedelta(seconds=offset), tz)
+        start = _cycle_start(settings, day)
+        for instant, _, payload in _mapped_cycle(events, start, tz):
             if instant <= now_utc:
                 continue
             if selected is not None and instant > selected[0]:

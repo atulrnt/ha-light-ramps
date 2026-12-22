@@ -15,6 +15,9 @@
   ];
   const COLOR_FIELDS = { brightness: [], temperature: ['start_kelvin', 'end_kelvin'], rgb: ['start_rgb', 'end_rgb'] };
   const RANGES = ['start', 'end', 'duration', 'steps', 'brightness', 'start_kelvin', 'end_kelvin'];
+  const HIDE = ['title', 'schedule', 'timeline', 'preview', 'save', 'status', ...FIELDS];
+  const MINUTE_MS = 60_000;
+  const MINUTE_SECONDS = 60;
   const EN = {
     title: 'Light ramps', subtitle: 'Lighting schedule', entry: 'Schedule', enabled: 'Enabled',
     start: 'Start lighting', end: 'Lights fully off', preview: 'Brightness profile',
@@ -24,10 +27,12 @@
     mode: 'Lighting mode', brightness: 'Target brightness', brightnessMode: 'Brightness only',
     temperature: 'Color temperature', rgb: 'RGB color', start_kelvin: 'Starting temperature',
     end_kelvin: 'Target temperature', start_rgb: 'Starting color', end_rgb: 'Target color',
-    save: 'Save settings', saved: 'Settings saved.', changed: 'Unsaved changes.',
+    save: 'Save settings', reset: 'Reset draft', saved: 'Settings saved.', changed: 'Unsaved changes.',
     loading: 'Loading schedules…', saving: 'Saving settings…', retry: 'Retry',
     empty: 'No light ramp schedules are available.', missing: 'The configured schedule was not found.',
+    ambiguous: 'The configured schedule matches more than one entry.', conflict: 'entry_id and schedule refer to different entries.',
     loadError: 'Could not load schedules.', saveError: 'Could not save settings. Your changes are still here.',
+    scheduleConflict: 'This schedule overlaps or touches another enabled schedule for the same light. Your changes are still here.',
     readOnly: 'Only Home Assistant administrators can save settings.',
     listDenied: 'Only Home Assistant administrators can access lighting schedules.',
     forbidden: 'Home Assistant denied permission to save. Your changes are still here.',
@@ -37,6 +42,7 @@
     direct: 'Direct on and off, without intermediate steps.', directDuration: '0 min · direct',
     phase: (peak, fall) => `Target at ${peak} · ramp down from ${fall}`,
     midnight: 'crosses midnight',
+    live: 'Dot: current position on the saved schedule.', useKelvin: (k) => `Use ${k} K`,
   };
   const FR = {
     title: 'Rampes lumineuses', subtitle: 'Cycle d’éclairage', entry: 'Cycle', enabled: 'Activé',
@@ -47,10 +53,12 @@
     mode: 'Mode d’éclairage', brightness: 'Intensité cible', brightnessMode: 'Intensité seule',
     temperature: 'Température de couleur', rgb: 'Couleur RVB', start_kelvin: 'Temp. de départ',
     end_kelvin: 'Temp. cible', start_rgb: 'Couleur de départ', end_rgb: 'Couleur cible',
-    save: 'Valider les réglages', saved: 'Réglages enregistrés.', changed: 'Modifications non enregistrées.',
+    save: 'Valider les réglages', reset: 'Annuler les modifications', saved: 'Réglages enregistrés.', changed: 'Modifications non enregistrées.',
     loading: 'Chargement des cycles…', saving: 'Enregistrement des réglages…', retry: 'Réessayer',
     empty: 'Aucun cycle d’éclairage disponible.', missing: 'Le cycle configuré est introuvable.',
+    ambiguous: 'Le cycle configuré correspond à plusieurs entrées.', conflict: 'entry_id et schedule désignent des entrées différentes.',
     loadError: 'Impossible de charger les cycles.', saveError: 'Échec de l’enregistrement. Vos modifications sont conservées.',
+    scheduleConflict: 'Ce cycle chevauche ou touche un autre cycle activé pour la même lumière. Vos modifications sont conservées.',
     readOnly: 'Seuls les administrateurs de Home Assistant peuvent enregistrer les réglages.',
     listDenied: 'Seuls les administrateurs de Home Assistant peuvent accéder aux cycles d’éclairage.',
     forbidden: 'Home Assistant a refusé l’enregistrement. Vos modifications sont conservées.',
@@ -60,6 +68,7 @@
     direct: 'Allumage et extinction sans palier intermédiaire.', directDuration: '0 min · direct',
     phase: (peak, fall) => `Cible à ${peak} · descente à ${fall}`,
     midnight: 'passe minuit',
+    live: 'Point : position actuelle dans le cycle enregistré.', useKelvin: (k) => `Utiliser ${k} K`,
   };
 
   const inRange = (v, min, max) => Number.isInteger(v) && v >= min && v <= max;
@@ -67,12 +76,13 @@
   const sameValue = (a, b) => a === b || (Array.isArray(a) && Array.isArray(b)
     && a.length === b.length && a.every((value, i) => value === b[i]));
   const copy = (s, fields = FIELDS) => Object.fromEntries(fields.map((k) => [k, Array.isArray(s[k]) ? [...s[k]] : s[k]]));
+  const sameSettings = (a, b) => FIELDS.every((key) => sameValue(a[key], b[key]));
   const spanOf = (s) => (s.end - s.start + DAY) % DAY;
   const hhmm = (minutes) => {
     const m = (minutes + DAY) % DAY;
     return `${String(Math.floor(m / 60)).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`;
   };
-  const timeValue = (text) => /^\d{2}:\d{2}$/.test(text)
+  const timeValue = (text) => /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(text)
     ? Number(text.slice(0, 2)) * 60 + Number(text.slice(3)) : null;
   const toHex = (rgb) => `#${rgb.map((v) => v.toString(16).padStart(2, '0')).join('')}`;
   const fromHex = (hex) => [1, 3, 5].map((i) => Number.parseInt(hex.slice(i, i + 2), 16));
@@ -80,10 +90,49 @@
   const validRecord = (record) => typeof record?.entry_id === 'string'
     && record.settings && typeof record.settings === 'object' && record.capabilities && typeof record.capabilities === 'object';
 
+  const mapping = (value) => value != null && [Object.prototype, null].includes(Object.getPrototypeOf(value));
+
+  function parseDefaults(defaults = {}) {
+    if (!mapping(defaults)) throw new Error('defaults must be a mapping');
+    const validators = {
+      start: (v) => inRange(v, 0, DAY - 1), end: (v) => inRange(v, 0, DAY - 1),
+      duration: (v) => inRange(v, 0, 120) && v % 10 === 0,
+      steps: (v) => inRange(v, 1, 60), brightness: (v) => inRange(v, 1, 100),
+      curve: (v) => typeof v === 'string' && Object.hasOwn(CURVES, v),
+      mode: (v) => typeof v === 'string' && Object.hasOwn(COLOR_FIELDS, v),
+      enabled: (v) => typeof v === 'boolean',
+      start_kelvin: (v) => v === null || inRange(v, 1, Number.MAX_SAFE_INTEGER),
+      end_kelvin: (v) => v === null || inRange(v, 1, Number.MAX_SAFE_INTEGER),
+      start_rgb: (v) => v === null || validRgb(v), end_rgb: (v) => v === null || validRgb(v),
+    };
+    return Object.fromEntries(Object.entries(defaults).map(([key, raw]) => {
+      if (!Object.hasOwn(validators, key)) throw new Error(`Unknown defaults field: ${key}`);
+      const value = ['start', 'end'].includes(key) && typeof raw === 'string' ? timeValue(raw) : raw;
+      if (!validators[key](value)) throw new Error(`Invalid defaults.${key}`);
+      return [key, Array.isArray(value) ? [...value] : value];
+    }));
+  }
+
   function temperatureBounds(caps) {
     const { min_kelvin: min, max_kelvin: max } = caps;
     return caps.temperature === true && Number.isInteger(min) && Number.isInteger(max) && min > 0 && max >= min
       ? { min, max } : null;
+  }
+
+  function prefill(record, defaults) {
+    const draft = copy({ ...record.settings, ...defaults });
+    if (defaults.mode === 'temperature') {
+      const bounds = temperatureBounds(record.capabilities);
+      if (bounds) {
+        if (!Object.hasOwn(defaults, 'start_kelvin')) draft.start_kelvin ??= bounds.min;
+        if (!Object.hasOwn(defaults, 'end_kelvin')) draft.end_kelvin ??= bounds.max;
+      }
+    }
+    if (defaults.mode === 'rgb') {
+      if (!Object.hasOwn(defaults, 'start_rgb')) draft.start_rgb ??= [255, 170, 90];
+      if (!Object.hasOwn(defaults, 'end_rgb')) draft.end_rgb ??= [255, 255, 255];
+    }
+    return draft;
   }
 
   function availableModes(caps) {
@@ -99,45 +148,98 @@
     return toHex(channels.map((c) => Math.round(Math.max(0, Math.min(c, 255)))));
   }
 
-  function validation(s, caps, baseline) {
+  function profileValidation(s) {
     if (!inRange(s.start, 0, DAY - 1) || !inRange(s.end, 0, DAY - 1)) return 'badTime';
     if (!spanOf(s)) return 'equal';
     if (!inRange(s.duration, 0, 120) || s.duration % 10 || !inRange(s.steps, 1, 60)
-        || !inRange(s.brightness, 1, 100) || !Object.hasOwn(CURVES, s.curve) || typeof s.enabled !== 'boolean'
-        || !Object.hasOwn(COLOR_FIELDS, s.mode)) return 'invalid';
-    if (s.duration * 2 > spanOf(s)) return 'overlap';
+        || !inRange(s.brightness, 1, 100) || typeof s.curve !== 'string' || !Object.hasOwn(CURVES, s.curve)) return 'invalid';
+    return s.duration * 2 > spanOf(s) ? 'overlap' : null;
+  }
+
+  function validation(s, caps, baseline) {
+    const invalid = profileValidation(s);
+    if (invalid) return invalid;
+    if (typeof s.enabled !== 'boolean' || typeof s.mode !== 'string' || !Object.hasOwn(COLOR_FIELDS, s.mode)) return 'invalid';
     if (COLOR_FIELDS.temperature.some((k) => (s[k] != null || s.mode === 'temperature') && !inRange(s[k], 1, Infinity))
         || COLOR_FIELDS.rgb.some((k) => (s[k] != null || s.mode === 'rgb') && !validRgb(s[k]))) return 'invalid';
+
+    const bounds = temperatureBounds(caps);
+    if (bounds && COLOR_FIELDS.temperature.some((k) => s[k] != null && !sameValue(s[k], baseline[k])
+        && !inRange(s[k], bounds.min, bounds.max))) return 'invalid';
 
     // A disabled schedule can retain its saved color profile without current lamp capabilities.
     const colorChanged = s.mode !== baseline.mode || COLOR_FIELDS[s.mode].some((k) => !sameValue(s[k], baseline[k]));
     if (!s.enabled && !colorChanged) return null;
     if (!availableModes(caps).includes(s.mode)) return 'invalid';
     if (s.mode === 'temperature') {
-      const { min, max } = temperatureBounds(caps);
+      const { min, max } = bounds;
       if (!inRange(s.start_kelvin, min, max) || !inRange(s.end_kelvin, min, max)) return 'invalid';
     }
     return null;
   }
 
   function profile(s) {
-    const span = spanOf(s);
+    const span = spanOf(s) * MINUTE_SECONDS;
     if (!s.duration || s.steps === 1) return [[0, s.brightness], [span, 0]];
-    const { duration: d, steps: n } = s;
+    const d = s.duration * MINUTE_SECONDS;
+    const n = s.steps;
     const level = (i) => s.brightness * CURVES[s.curve](i / n);
     const rise = Array.from({ length: n }, (_, i) => [d * i / (n - 1), level(i + 1)]);
     const fall = Array.from({ length: n }, (_, i) => [span - d + d * i / n, level(n - i)]);
     return [...rise, ...fall, [span, 0]];
   }
 
-  const range = (id, min, max, step = 1, css = '') => `<input id="${id}" type="range" min="${min}" max="${max}" step="${step}" class="${css}">`;
-  const slider = (id, min, max, step, css) => `<div class="slider">
+  const plotX = (offset, span) => 4 + 292 * offset / span;
+  const plotY = (brightness) => 55 - 51 * brightness / 100;
+  const plot = (s, points) => `M0 55 ${points.map(([offset, level]) =>
+    `H${plotX(offset, spanOf(s) * MINUTE_SECONDS).toFixed(2)} V${plotY(level).toFixed(2)}`).join(' ')} H300`;
+
+  function scheduledPosition(window, now, span, points) {
+    if (!Number.isFinite(window?.start) || !Number.isFinite(window?.end)
+      || now < window.start || now >= window.end || !Array.isArray(window.steps)) return null;
+    let last;
+    let next = [window.end, span];
+    for (const step of window.steps) {
+      if (!Array.isArray(step)) return null;
+      const [epoch, offset] = step;
+      if (!Number.isFinite(epoch) || !Number.isFinite(offset) || epoch < window.start || epoch > window.end
+        || offset < 0 || offset > span || (last && (epoch < last[0] || offset < last[1]))) return null;
+      if (epoch > now) {
+        next = step;
+        break;
+      }
+      // When the spring gap maps several steps to one instant, the last one wins.
+      last = step;
+    }
+    if (!last) return null;
+    const [epoch, offset] = last;
+    // Use the last mapped step for brightness, not the interpolated x coordinate.
+    const point = points.find(([nominal]) => Math.abs(nominal - offset) <= 1e-6);
+    if (!point) return null;
+    // A spring-forward jump may combine several nominal steps. Stay on the
+    // current plateau before the jump, rather than drawing across skipped steps.
+    const plateauEnd = points.find(([nominal]) => nominal > offset + 1e-6)?.[0] ?? span;
+    const endpoint = Math.min(next[1], plateauEnd);
+    return [offset + (endpoint - offset) * (now - epoch) / (next[0] - epoch), point[1]];
+  }
+
+  function wallMinute(clock, now) {
+    if (!clock) return null;
+    const t = Object.fromEntries(clock.formatToParts(now).map(({ type, value }) => [type, Number(value)]));
+    return t.hour * 60 + t.minute + t.second / 60 + now % 1000 / MINUTE_MS;
+  }
+
+  const range = (id, min, max, step = 1, css = '') => `<input id="${id}" type="range" ${min == null ? '' : `min="${min}" max="${max}"`} step="${step}" class="${css}">`;
+  const slider = (id, min, max, step, css) => `<div class="slider" data-field="${id}">
     <div class="row"><label for="${id}" data-text="${id}"></label><output id="${id}Value" for="${id}"></output></div>
-    ${range(id, min, max, step, css)}</div>`;
-  const selectRow = (id, items = []) => `<div class="row choice" id="${id}Row">
-    <label for="${id}" data-text="${id}"></label><select id="${id}">${items.map((item) => `<option value="${item}" data-text="${item}"></option>`).join('')}</select></div>`;
-  const timeInput = (id) => `<div><label id="${id}Label" for="${id}Time" data-text="${id}"></label>
+    ${range(id, min, max, step, css)}${css === 'temperature' ? `<button class="secondary" id="${id}Fixed" type="button" hidden></button>` : ''}</div>`;
+  const selectRow = (id) => `<div class="row choice" id="${id}Row">
+    <label for="${id}" data-text="${id}"></label><select id="${id}"></select></div>`;
+  const timeInput = (id) => `<div data-field="${id}"><label id="${id}Label" for="${id}Time" data-text="${id}"></label>
     <input id="${id}Time" type="time" step="60" required></div>`;
+  const curveButtons = Object.entries(CURVES).map(([name, fn]) => `<button type="button" data-curve="${name}" aria-pressed="false">
+    <svg viewBox="0 0 32 24" aria-hidden="true"><path d="${Array.from({ length: 17 }, (_, i) =>
+      `${i ? 'L' : 'M'}${2 + 28 * i / 16} ${(21 - 18 * fn(i / 16)).toFixed(2)}`).join(' ')}"/></svg></button>`).join('');
 
   const TEMPLATE = `
     <style>
@@ -149,16 +251,19 @@
         --lr-accent:var(--primary-color,#007b9e);--lr-sun:var(--warning-color,#c2781f);
         --lr-inset:var(--secondary-background-color,#f3f5f6);--lr-thumb-border:var(--card-background-color,#fff)}
       .body{padding:20px;line-height:1.45}
+      .sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px!important;overflow:hidden;
+        clip-path:inset(50%);white-space:nowrap}
       .eyebrow{font-size:.72rem;letter-spacing:.13em;text-transform:uppercase;color:var(--lr-muted);font-weight:750}
       h2{margin:.12em 0 .45em;font-size:1.65rem;line-height:1.2;overflow-wrap:anywhere}
       small,#status{color:var(--lr-muted)}
       .row,.ticks,.ends{display:flex;justify-content:space-between;align-items:center;gap:8px 12px}
       .row{margin-top:12px;font-weight:650}
       .row label{min-width:0;overflow-wrap:anywhere}
-      output,.ends input{font-variant-numeric:tabular-nums;font-weight:700;white-space:nowrap}
+      output,.ends input{font-variant-numeric:tabular-nums;font-weight:700}
+      output{text-align:end;overflow-wrap:anywhere;min-width:0}
       .ends{margin-top:12px;align-items:start}
       .ends>div{min-width:0}
-      .ends>div:last-child{text-align:end}
+      .ends>div+div:not([hidden]){margin-inline-start:auto;text-align:end}
       .ends label{display:block;font-size:.81rem;color:var(--lr-muted)}
       .ends input{font-size:1.08rem;max-width:100%;min-height:34px;padding:2px 4px;color:inherit}
       input,select,button{font:inherit;color:inherit}
@@ -190,47 +295,79 @@
       .preview{margin:15px 0 2px;padding:10px 12px;background:var(--lr-inset);border-radius:13px;border:1px solid var(--lr-line)}
       .preview svg{width:100%;height:64px;display:block}
       .preview path{fill:none;stroke:var(--lr-accent);stroke-width:2.5;stroke-linejoin:round;vector-effect:non-scaling-stroke}
-      hr{border:0;border-top:1px solid var(--lr-line);margin:16px 0 0}
-      .pair{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0 16px}
+      .preview #savedProfile{stroke:var(--lr-sun);stroke-dasharray:4 4;stroke-width:1.5}
+      #cursor{fill:var(--lr-sun);stroke:var(--lr-thumb-border);stroke-width:1.5;vector-effect:non-scaling-stroke}
+      #liveLabel{display:block}
+      .form,.pair{display:grid;grid-template-columns:minmax(0,1fr);gap:10px 20px}
+      .form:not([hidden]){border-top:1px solid var(--lr-line);margin-top:16px;padding-top:6px}
+      .pair{grid-column:1/-1}
+      .form .row{margin-top:6px}
+      .curve-label{display:block;font-weight:650;margin-top:6px}
+      #curve{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:4px;margin-top:4px}
+      #curve button{min-width:0;margin:0;padding:4px;border:1px solid var(--lr-line);border-radius:8px;
+        background:var(--lr-inset);color:var(--primary-text-color,#202124)}
+      #curve button[aria-pressed=true]{border-color:var(--lr-accent);box-shadow:inset 0 0 0 1px var(--lr-accent)}
+      #curve svg{display:block;width:100%;height:24px}
+      #curve path{fill:none;stroke:currentColor;stroke-width:2.5;stroke-linecap:round}
       .intensity{--track:linear-gradient(90deg,var(--lr-line),var(--lr-accent))}
       input[type=color]{width:44px;min-width:44px;height:36px;padding:3px;cursor:pointer}
       #enabled{margin:0;width:20px;height:20px;accent-color:var(--lr-accent)}
       button{margin-top:12px;width:100%;border:0;border-radius:12px;padding:10px;min-height:44px;
         background:var(--lr-accent);color:var(--text-primary-color,#fff);font-weight:750;cursor:pointer}
       button:disabled{opacity:.55;cursor:not-allowed}
+      .secondary{background:var(--lr-inset);color:inherit;border:1px solid var(--lr-line);overflow-wrap:anywhere}
+      #actions{display:flex;flex-wrap:wrap;gap:0 10px}
+      #actions button{flex:1 1 130px;overflow-wrap:anywhere}
       #status{min-height:1.45em;margin:.55em 0 0;overflow-wrap:anywhere}
       #status.error{color:var(--error-color,#b22029)}
-      @container (max-width: 420px){.body{padding:15px}.pair{grid-template-columns:1fr}}
+      @container (min-width: 421px){.form,.pair{grid-template-columns:repeat(2,minmax(0,1fr))}}
+      @container (max-width: 420px){.body{padding:14px}}
+      @container (max-width: 269px){
+        .body{padding:10px}.ends{display:grid;grid-template-columns:minmax(0,1fr)}
+        .ends>div+div:not([hidden]){margin-inline-start:0;text-align:start}
+        .choice{align-items:stretch;flex-direction:column}.choice select{max-width:100%}
+        .ticks span:nth-child(even){display:none}
+      }
     </style>
     <ha-card><div class="body">
-      <div class="eyebrow" data-text="subtitle"></div><h2 id="title"></h2>
+      <header data-field="title"><div class="eyebrow" data-text="subtitle"></div><h2 id="title"></h2></header>
       ${selectRow('entry')}
       <div id="settings" hidden>
-        <div class="row"><label for="enabled" data-text="enabled"></label><input id="enabled" type="checkbox"></div>
-        <div class="ends">${timeInput('start')}${timeInput('end')}</div>
-        <div class="timeline" id="timeline">
-          <div class="rail" aria-hidden="true"><div class="period" id="periodA"></div><div class="period" id="periodB"></div></div>
-          ${range('start', 0, DAY - 1)}${range('end', 0, DAY - 1)}
+        <div class="ends" id="ends">${timeInput('start')}${timeInput('end')}</div>
+        <div data-field="timeline">
+          <div class="timeline" id="timeline">
+            <div class="rail" aria-hidden="true"><div class="period" id="periodA"></div><div class="period" id="periodB"></div></div>
+            ${range('start', 0, DAY - 1)}${range('end', 0, DAY - 1)}
+          </div>
+          <div class="ticks" aria-hidden="true"><span>00:00</span><span>06:00</span><span>12:00</span><span>18:00</span><span>24:00</span></div>
         </div>
-        <div class="ticks" aria-hidden="true"><span>00:00</span><span>06:00</span><span>12:00</span><span>18:00</span><span>24:00</span></div>
-        <div class="preview"><div class="eyebrow" data-text="preview"></div>
-          <svg id="graph" viewBox="0 0 300 60" preserveAspectRatio="none" role="img"><path id="profile"></path></svg>
+        <div class="preview" data-field="preview"><div class="eyebrow" data-text="preview"></div>
+          <svg id="graph" viewBox="0 0 300 60" preserveAspectRatio="none" role="img" aria-describedby="phase liveLabel">
+            <path id="profile"></path><path id="savedProfile" hidden></path><circle id="cursor" r="3.5" hidden></circle>
+          </svg>
           <small id="phase"></small>
+          <small id="liveLabel" data-text="live" hidden></small>
         </div>
-        <hr>
-        ${slider('duration', 0, 120, 10)}
-        ${slider('steps', 1, 60, 1)}
-        ${selectRow('curve', Object.keys(CURVES))}
-        ${selectRow('mode')}
-        <div class="pair" id="temperature" hidden>
-          ${slider('start_kelvin', 1000, 1000, 1, 'temperature')}${slider('end_kelvin', 1000, 1000, 1, 'temperature')}
+        <div class="form" id="form">
+          ${slider('duration', 0, 120, 10)}
+          ${slider('steps', 1, 60, 1)}
+          <div data-field="curve"><span class="curve-label" id="curveLabel" data-text="curve"></span>
+            <div id="curve" role="group" aria-labelledby="curveLabel">${curveButtons}</div></div>
+          ${slider('brightness', 1, 100, 1, 'intensity')}
+          ${selectRow('mode')}
+          <div class="row" data-field="enabled"><label for="enabled" data-text="enabled"></label><input id="enabled" type="checkbox"></div>
+          <div class="pair" id="temperature" hidden>
+            ${slider('start_kelvin', null, null, 1, 'temperature')}${slider('end_kelvin', null, null, 1, 'temperature')}
+          </div>
+          <div class="pair" id="rgb" hidden>
+            <div class="row" data-field="start_rgb"><label for="start_rgb" data-text="start_rgb"></label><input id="start_rgb" type="color"></div>
+            <div class="row" data-field="end_rgb"><label for="end_rgb" data-text="end_rgb"></label><input id="end_rgb" type="color"></div>
+          </div>
         </div>
-        <div class="pair" id="rgb" hidden>
-          <div class="row"><label for="start_rgb" data-text="start_rgb"></label><input id="start_rgb" type="color"></div>
-          <div class="row"><label for="end_rgb" data-text="end_rgb"></label><input id="end_rgb" type="color"></div>
+        <div id="actions" data-field="save">
+          <button id="save" type="button" data-text="save" disabled></button>
+          <button id="reset" class="secondary" type="button" data-text="reset" disabled></button>
         </div>
-        ${slider('brightness', 1, 100, 1, 'intensity')}
-        <button id="save" type="button" data-text="save" disabled></button>
       </div>
       <button id="retry" type="button" data-text="retry" hidden></button>
       <p id="status" role="status" aria-live="polite"></p>
@@ -244,6 +381,9 @@
       this._records = new Map();
       this._drafts = new Map();
       this._generation = 0;
+      this._hidden = new Set();
+      this._curveButtons = [...this.$.curve.querySelectorAll('button')];
+      this._hideTargets = [...this.shadowRoot.querySelectorAll('[data-field]')];
       this._text = EN;
       this._localize();
       for (const id of RANGES) this.$[id].addEventListener('input', () => this._edit(id, this.$[id].valueAsNumber));
@@ -252,26 +392,72 @@
         this.$[id].setAttribute('aria-labelledby', `${id}Label`);
         time.addEventListener('input', () => this._edit(id, timeValue(time.value), time));
       }
-      for (const id of ['curve', 'mode']) this.$[id].addEventListener('change', () => this._edit(id, this.$[id].value));
+      for (const button of this._curveButtons) button.addEventListener('click', () => this._edit('curve', button.dataset.curve));
+      this.$.mode.addEventListener('change', () => this._edit('mode', this.$.mode.value));
+      for (const id of COLOR_FIELDS.temperature) {
+        this.$[`${id}Fixed`].addEventListener('click', () => {
+          const bounds = this._record && temperatureBounds(this._record.capabilities);
+          if (bounds && bounds.min === bounds.max) this._edit(id, bounds.min);
+        });
+      }
       for (const id of ['start_rgb', 'end_rgb']) this.$[id].addEventListener('input', () => this._edit(id, fromHex(this.$[id].value)));
       this.$.enabled.addEventListener('change', () => this._edit('enabled', this.$.enabled.checked));
-      this.$.entry.addEventListener('change', () => this._select(this.$.entry.value));
+      this.$.entry.addEventListener('change', () => {
+        if (!this.$.entryRow.hidden && !this._saving && this._records.has(this.$.entry.value)) this._select(this.$.entry.value);
+      });
       this.$.retry.addEventListener('click', () => this._load());
       this.$.save.addEventListener('click', () => this._save());
+      this.$.reset.addEventListener('click', () => {
+        if (!this._draft || this.$.reset.disabled) return;
+        this._drafts.set(this._entryId, copy(this._record.settings));
+        this._select(this._entryId);
+      });
     }
 
     static getStubConfig() { return {}; }
 
     getCardSize() { return 11; }
 
+    getGridOptions() { return { columns: 'full', min_columns: 6, rows: 'auto' }; }
+
+    connectedCallback() {
+      this._syncClock();
+    }
+
+    disconnectedCallback() {
+      clearInterval(this._clockTimer);
+      this._clockTimer = undefined;
+    }
+
     setConfig(config) {
-      const id = config?.entry_id;
-      if (id !== undefined && (typeof id !== 'string' || !id.trim())) {
-        throw new Error('entry_id must be a non-empty string');
+      const { entry_id, schedule, defaults, hide = [] } = config ?? {};
+      for (const [key, value] of Object.entries({ entry_id, schedule })) {
+        if (value !== undefined && (typeof value !== 'string' || !value.trim())) {
+          throw new Error(`${key} must be a non-empty string`);
+        }
       }
-      const changed = !this._config || this._config.entry_id !== id;
-      this._config = { entry_id: id };
+      if (!Array.isArray(hide) || [...hide].some((field) => !HIDE.includes(field))) {
+        throw new Error('hide must be a list of supported field names');
+      }
+      const parsed = parseDefaults(defaults);
+      const changed = !this._config || this._config.entry_id !== entry_id || this._config.schedule !== schedule;
+      const oldDefaults = this._config?.defaults;
+      const defaultsChanged = oldDefaults && !sameSettings(oldDefaults, parsed);
+      this._config = { entry_id, schedule, defaults: parsed };
+      this._hidden = new Set(hide);
+      for (const node of this._hideTargets) node.hidden = this._hidden.has(node.dataset.field);
+      this.$.status.classList.toggle('sr-only', this._hidden.has('status'));
+      if (defaultsChanged && this._loaded) {
+        for (const [id, draft] of this._drafts) {
+          const record = this._records.get(id);
+          if (record && (sameSettings(draft, record.settings) || sameSettings(draft, prefill(record, oldDefaults)))) {
+            this._drafts.set(id, prefill(record, parsed));
+          }
+        }
+      }
       if (changed && this._loaded) this._chooseEntry();
+      else if (defaultsChanged && this._record && this._draft !== this._drafts.get(this._entryId)) this._select(this._entryId);
+      else this._update();
       this._loadIfReady();
     }
 
@@ -287,11 +473,25 @@
       const userChanged = this._userId != null && user?.id != null && this._userId !== user.id;
       const wasAdmin = this._isAdmin;
       this._hass = hass;
+      const timeZone = hass?.config?.time_zone;
+      if (timeZone !== this._timeZone) {
+        this._timeZone = timeZone;
+        this._clock = null;
+        if (timeZone) {
+          try {
+            this._clock = new Intl.DateTimeFormat('en-GB', {
+              timeZone, hourCycle: 'h23', hour: '2-digit', minute: '2-digit', second: '2-digit',
+            });
+          } catch { /* No trustworthy fallback clock for an invalid HA timezone. */ }
+        }
+        this._drawCursor();
+      }
       if (user?.id != null) this._userId = user.id;
       this._isAdmin = user?.is_admin === true;
       if (userChanged) {
         ++this._generation;
         this._records.clear();
+        this._duplicateIds = false;
         this._drafts.clear();
         this._loaded = this._loading = this._saving = this._denied = false;
         this._loadError = null;
@@ -314,6 +514,10 @@
       this.$.settings.closest('.body').lang = this._text === FR ? 'fr' : 'en';
       for (const el of this.shadowRoot.querySelectorAll('[data-text]')) el.textContent = this._text[el.dataset.text];
       this.$.graph.setAttribute('aria-label', this._text.graph);
+      for (const button of this._curveButtons) {
+        button.title = this._text[button.dataset.curve];
+        button.setAttribute('aria-label', button.title);
+      }
       this._update();
     }
 
@@ -332,6 +536,7 @@
         if (generation !== this._generation) return;
         if (!Array.isArray(records) || !records.every(validRecord)) throw new Error('Invalid list response');
         this._records = new Map(records.map((record) => [record.entry_id, record]));
+        this._duplicateIds = this._records.size !== records.length;
         this._loaded = true;
         this._chooseEntry();
       } catch (error) {
@@ -345,21 +550,33 @@
     }
 
     _chooseEntry() {
-      const pinned = this._config?.entry_id;
-      const id = pinned ?? (this._records.has(this._entryId) ? this._entryId : this._records.keys().next().value);
+      const { entry_id, schedule } = this._config ?? {};
+      this._pinned = entry_id !== undefined || schedule !== undefined;
+      this._selectionError = this._duplicateIds ? 'ambiguous' : null;
+      let id = entry_id;
+      if (schedule !== undefined && !this._selectionError) {
+        const matches = [...this._records.values()].filter((item) => item.title === schedule);
+        if (matches.length > 1) this._selectionError = 'ambiguous';
+        else if (!matches.length) this._selectionError = 'missing';
+        else if (entry_id !== undefined && !this._records.has(entry_id)) this._selectionError = 'missing';
+        else if (entry_id !== undefined && entry_id !== matches[0].entry_id) this._selectionError = 'conflict';
+        else id = matches[0].entry_id;
+      }
+      if (!this._pinned) id = this._records.has(this._entryId) ? this._entryId : this._records.keys().next().value;
       this.$.entry.replaceChildren();
       for (const [value, record] of this._records) {
         this.$.entry.add(new Option(record.title || value, value));
       }
-      this.$.entryRow.hidden = pinned !== undefined || this._records.size < 2;
-      this._select(id);
+      this._select(this._selectionError ? undefined : id);
     }
 
     _select(id) {
       this._entryId = id;
       this._record = this._records.get(id);
       this._message = null;
-      if (this._record && !this._drafts.has(id)) this._drafts.set(id, copy(this._record.settings));
+      if (this._record && !this._drafts.has(id)) {
+        this._drafts.set(id, prefill(this._record, this._config.defaults));
+      }
       this._draft = this._record ? this._drafts.get(id) : null;
       this.$.entry.value = id ?? '';
       this.$.settings.hidden = !this._record;
@@ -378,20 +595,24 @@
         this.$.mode.add(option);
       }
       const bounds = temperatureBounds(caps);
-      if (bounds) {
-        const { min, max } = bounds;
-        const colors = [0, .25, .5, .75, 1].map((t) => kelvinColor(min + (max - min) * t));
-        for (const id of ['start_kelvin', 'end_kelvin']) {
-          const el = this.$[id];
+      for (const id of COLOR_FIELDS.temperature) {
+        const el = this.$[id];
+        if (bounds) {
+          const { min, max } = bounds;
+          const colors = [0, .25, .5, .75, 1].map((t) => kelvinColor(min + (max - min) * t));
           el.min = min;
           el.max = max;
           el.style.setProperty('--track', `linear-gradient(90deg,${colors.join(',')})`);
+          el.value = s[id] ?? (id === 'start_kelvin' ? min : max);
+        } else {
+          el.removeAttribute('min');
+          el.removeAttribute('max');
+          el.style.removeProperty('--track');
         }
       }
       for (const id of RANGES) if (s[id] !== null && s[id] !== undefined) this.$[id].value = s[id];
       for (const id of ['start', 'end']) this.$[`${id}Time`].value = inRange(s[id], 0, DAY - 1) ? hhmm(s[id]) : '';
       this.$.enabled.checked = s.enabled;
-      this.$.curve.value = s.curve;
       this.$.mode.value = s.mode;
       for (const id of ['start_rgb', 'end_rgb']) this.$[id].value = validRgb(s[id]) ? toHex(s[id]) : '#000000';
     }
@@ -402,6 +623,7 @@
       const caps = this._record.capabilities;
       if (id === 'mode' && !availableModes(caps).includes(value)) return;
       s[id] = value;
+      if (COLOR_FIELDS.temperature.includes(id)) this.$[id].value = value;
       this._message = null;
       if (id === 'start' || id === 'end') {
         if (!source) this.$[`${id}Time`].value = hhmm(value);
@@ -432,30 +654,52 @@
       const s = this._draft;
       this.$.title.textContent = this._record?.title || t.title;
       this.$.retry.hidden = !this._loadError || (this._loadError === 'listDenied' && !this._isAdmin);
+      this.$.entryRow.hidden = this._hidden.has('schedule') || this._pinned || this._records.size < 2 || Boolean(this._selectionError);
       this.$.entry.disabled = Boolean(this._saving);
+      this.$.ends.hidden = this._hidden.has('start') && this._hidden.has('end');
+      for (const id of ['start', 'end']) this.$[id].hidden = this._hidden.has(id);
       let message = this._loading ? 'loading' : this._loadError;
       let error = Boolean(this._loadError);
       if (s) {
         const caps = this._record.capabilities;
         const invalid = validation(s, caps, this._record.settings);
         const locked = !this._isAdmin || this._denied || this._saving;
-        this.$.modeRow.hidden = this.$.mode.options.length === 1 && s.mode === 'brightness';
-        this.$.temperature.hidden = s.mode !== 'temperature' || !temperatureBounds(caps);
-        this.$.rgb.hidden = s.mode !== 'rgb' || caps.rgb !== true;
+        const bounds = temperatureBounds(caps);
+        this.$.modeRow.hidden = this._hidden.has('mode') || (this.$.mode.options.length === 1 && s.mode === 'brightness');
+        this.$.temperature.hidden = s.mode !== 'temperature' || !bounds || COLOR_FIELDS.temperature.every((id) => this._hidden.has(id));
+        this.$.rgb.hidden = s.mode !== 'rgb' || caps.rgb !== true || COLOR_FIELDS.rgb.every((id) => this._hidden.has(id));
+        this.$.form.hidden = [...this.$.form.children].every((el) => el.hidden);
         for (const el of this.$.settings.querySelectorAll('input,select')) el.disabled = Boolean(locked);
+        for (const button of this._curveButtons) {
+          button.setAttribute('aria-pressed', String(button.dataset.curve === s.curve));
+          button.disabled = Boolean(locked);
+        }
+        for (const id of COLOR_FIELDS.temperature) {
+          const fixed = bounds && bounds.min === bounds.max;
+          const button = this.$[`${id}Fixed`];
+          this.$[id].disabled = Boolean(locked || fixed || !bounds);
+          button.hidden = !fixed || s[id] === bounds.min;
+          button.disabled = Boolean(locked);
+          if (fixed) {
+            button.textContent = t.useKelvin(bounds.min);
+            button.setAttribute('aria-label', `${t[id]}: ${button.textContent}`);
+          }
+        }
         const dirty = this._changedFields().length > 0;
-        this.$.save.disabled = Boolean(locked || invalid || !dirty);
+        this.$.save.disabled = Boolean(locked || invalid || !dirty || this._hidden.has('save'));
+        this.$.reset.disabled = Boolean(locked || !dirty || this._hidden.has('save'));
         this._draw(s, invalid);
         message = this._saving ? 'saving' : this._denied ? 'forbidden' : !this._isAdmin ? 'readOnly'
           : invalid || this._message || (dirty ? 'changed' : null);
-        error = Boolean(invalid || this._denied || this._message === 'saveError');
+        error = Boolean(invalid || this._denied || ['saveError', 'scheduleConflict'].includes(this._message));
       } else if (!message && this._loaded) {
-        message = this._config.entry_id !== undefined ? 'missing' : 'empty';
-        error = message === 'missing';
+        message = this._selectionError || (this._pinned ? 'missing' : 'empty');
+        error = message !== 'empty';
       }
       const status = message ? t[message] : '';
       if (this.$.status.textContent !== status) this.$.status.textContent = status;
       this.$.status.classList.toggle('error', error);
+      this._syncClock();
     }
 
     _draw(s, invalid) {
@@ -475,7 +719,7 @@
       };
       const hasTimes = inRange(s.start, 0, DAY - 1) && inRange(s.end, 0, DAY - 1);
       const overnight = hasTimes && s.end < s.start;
-      this.$.timeline.classList.toggle('coincident', hasTimes && s.start === s.end);
+      this.$.timeline.classList.toggle('coincident', hasTimes && s.start === s.end && !this.$.start.hidden && !this.$.end.hidden);
       period('periodA', hasTimes ? s.start : 0, hasTimes ? (overnight ? DAY - 1 : s.end) : 0);
       period('periodB', 0, overnight ? s.end : 0);
       const direct = s.duration === 0 || s.steps === 1;
@@ -483,13 +727,80 @@
         direct ? t.direct : t.phase(hhmm(s.start + s.duration), hhmm(s.end - s.duration)),
         ...(overnight ? [t.midnight] : []),
       ].join(' · ');
-      const path = invalid ? '' : `M0 55 ${profile(s).map(([m, p]) =>
-        `H${(4 + 292 * m / spanOf(s)).toFixed(2)} V${(55 - 51 * p / 100).toFixed(2)}`).join(' ')} H300`;
+      const path = invalid ? '' : plot(s, profile(s));
       this.$.profile.setAttribute('d', path);
+      const saved = this._record.settings;
+      this._savedPoints = saved.enabled === true && !profileValidation(saved) ? profile(saved) : null;
+      const savedPath = this._savedPoints ? plot(saved, this._savedPoints) : '';
+      this.$.savedProfile.setAttribute('d', savedPath === path ? '' : savedPath);
+    }
+
+    _syncClock() {
+      const shouldRun = this.isConnected && this._record?.settings.enabled === true && !this._hidden.has('preview');
+      if (shouldRun && this._clockTimer === undefined) {
+        this._clockTimer = setInterval(() => this._tickClock(), 1000);
+      } else if (!shouldRun && this._clockTimer !== undefined) {
+        clearInterval(this._clockTimer);
+        this._clockTimer = undefined;
+      }
+      this._tickClock();
+    }
+
+    _tickClock(now = Date.now()) {
+      this._drawCursor(now);
+      const record = this._record;
+      const end = record?.active_window?.end;
+      if (!this.isConnected || this._hidden.has('preview') || !this._isAdmin || this._denied
+          || this._saving || this._windowRefreshing || record?.settings.enabled !== true
+          || !Number.isFinite(end) || now < end || now < (this._windowRetryAt ?? 0)) return;
+      this._windowRetryAt = now + 60_000;
+      void this._refreshWindow(record);
+    }
+
+    async _refreshWindow(record) {
+      const generation = this._generation;
+      this._windowRefreshing = true;
+      try {
+        const records = await this._hass.callWS({ type: 'light_ramps/list' });
+        if (generation !== this._generation || !this.isConnected || !this._isAdmin || this._saving
+            || this._record !== record || !Array.isArray(records)) return;
+        const fresh = records.find((item) => validRecord(item) && item.entry_id === record.entry_id);
+        // Refresh the preview alone, not the editor baseline or any unsaved input.
+        record.active_window = fresh && sameSettings(fresh.settings, record.settings) ? fresh.active_window ?? null : null;
+        this._drawCursor();
+      } catch { /* Leave the cursor hidden and retry at most once per minute. */ }
+      finally { this._windowRefreshing = false; }
+    }
+
+    _drawCursor(now = Date.now()) {
+      const s = this._record?.settings;
+      let position = null;
+      const span = s ? spanOf(s) * MINUTE_SECONDS : 0;
+      if (s?.enabled === true && span > 0 && this._savedPoints && !this._hidden.has('preview')) {
+        if (Object.hasOwn(this._record, 'active_window')) {
+          // Do not infer a future cycle or a lit state from an expired or null response.
+          position = scheduledPosition(this._record.active_window, now, span, this._savedPoints);
+        } else {
+          // Legacy backend only: use HA's timezone, never the browser's timezone.
+          const minute = wallMinute(this._clock, now);
+          if (minute !== null) {
+            const offset = ((minute - s.start + DAY) % DAY) * MINUTE_SECONDS;
+            if (offset < span) position = [offset, this._savedPoints.findLast(([nominal]) => nominal <= offset)[1]];
+          }
+        }
+      }
+      const live = position !== null;
+      this.$.cursor.toggleAttribute('hidden', !live);
+      this.$.liveLabel.hidden = !live;
+      this.$.savedProfile.toggleAttribute('hidden', !live || !this.$.savedProfile.getAttribute('d'));
+      if (!live) return;
+      const [offset, level] = position;
+      this.$.cursor.setAttribute('cx', plotX(offset, span).toFixed(2));
+      this.$.cursor.setAttribute('cy', plotY(level).toFixed(2));
     }
 
     async _save() {
-      if (!this._hass?.callWS || !this._draft || !this._isAdmin || this._denied || this._saving
+      if (!this._hass?.callWS || !this._draft || !this._isAdmin || this._denied || this._saving || this._hidden.has('save')
           || validation(this._draft, this._record.capabilities, this._record.settings)) return;
       // The server merges with current settings; never resend untouched values from a stale card.
       const changed = this._changedFields();
@@ -506,16 +817,12 @@
         if (!validRecord(record) || record.entry_id !== id) throw new Error('Invalid save response');
         this._records.set(id, record);
         this._drafts.set(id, copy(record.settings));
-        if (this._entryId === id) {
-          this._select(id);
-          this._message = 'saved';
-        }
-        const option = [...this.$.entry.options].find((item) => item.value === id);
-        if (option) option.textContent = record.title || id;
+        this._chooseEntry();
+        if (this._entryId === id) this._message = 'saved';
       } catch (error) {
         if (generation === this._generation) {
           if (forbidden(error)) this._denied = true;
-          else if (this._entryId === id) this._message = 'saveError';
+          else if (this._entryId === id) this._message = error?.code === 'schedule_conflict' ? 'scheduleConflict' : 'saveError';
         }
       } finally {
         if (generation === this._generation) {

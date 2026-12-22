@@ -15,8 +15,8 @@
       "invalid_light": "Choose an existing light or light group."
     },
     "abort": {
-      "already_configured": "There is already a schedule for this light or light group.",
-      "already_in_progress": "A schedule for this light or light group is already being configured."
+      "already_configured": "A schedule with this name already exists for this light or light group.",
+      "already_in_progress": "A schedule with this name is already being configured for this light or light group."
     }
   }
 }

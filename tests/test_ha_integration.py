@@ -2,7 +2,7 @@
 
 import asyncio
 import socket
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
@@ -17,6 +17,7 @@ from homeassistant import loader
 from homeassistant.auth.const import GROUP_ID_ADMIN, GROUP_ID_USER
 from homeassistant.bootstrap import async_from_config_dict
 from homeassistant.components import frontend
+from homeassistant.config_entries import ConfigEntryDisabler
 from homeassistant.core import HassJob, HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 
@@ -113,7 +114,8 @@ async def test_real_config_flow_websocket_and_static_asset(hass, monkeypatch):
     assert created["type"] == "create_entry"
     entry = created["result"]
     assert entry.title == "Reading Room"
-    assert (await _flow(hass, "light.group", "Duplicate"))[
+    assert entry.unique_id == "light.group:reading room"
+    assert (await _flow(hass, "light.group", "ＲＥＡＤＩＮＧ   ROOM"))[
         "reason"
     ] == "already_configured"
     other = await _flow(hass, "light.white", "White")
@@ -153,6 +155,7 @@ async def test_real_config_flow_websocket_and_static_asset(hass, monkeypatch):
             **args,
             "title": "Reading Room",
             "settings": defaults,
+            "active_window": None,
             "capabilities": {
                 "temperature": True,
                 "rgb": True,
@@ -194,6 +197,7 @@ async def test_real_config_flow_websocket_and_static_asset(hass, monkeypatch):
                       "start": 545, "end": 1065, "duration": 50},
         )
         assert saved["success"]
+        assert saved["result"]["active_window"]["start"] < saved["result"]["active_window"]["end"]
         settings = saved["result"]["settings"]
         assert settings["enabled"] and settings["start_kelvin"] == 2400
         assert (settings["start"], settings["end"], settings["duration"]) == (545, 1065, 50)
@@ -205,8 +209,165 @@ async def test_real_config_flow_websocket_and_static_asset(hass, monkeypatch):
         hass.states.async_set("light.second", "unavailable")
         disabled = await _command(admin, 8, "save", **args, settings={"enabled": False})
         assert disabled["success"] and not disabled["result"]["settings"]["enabled"]
+        assert disabled["result"]["active_window"] is None
         await non_admin.close()
         await admin.close()
+
+
+@pytest.mark.asyncio
+async def test_named_schedules_conflicts_and_active_windows(hass, monkeypatch):
+    zone = ZoneInfo("Europe/Paris")
+    clock = SimpleNamespace(now=datetime(2026, 2, 2, 0, 30, tzinfo=zone))
+    monkeypatch.setattr(
+        light_ramps, "dt_util", SimpleNamespace(DEFAULT_TIME_ZONE=zone, now=lambda: clock.now)
+    )
+    monkeypatch.setattr(light_ramps, "async_track_point_in_utc_time", lambda *_: lambda: None)
+    _light(hass, "light.lamp")
+    _light(hass, "light.unrelated")
+    hass.states.async_set("light.inner", "off", {"entity_id": ["light.lamp"]})
+    hass.states.async_set("light.outer", "off", {"entity_id": ["light.inner"]})
+    legacy = (await _flow(hass, "light.lamp", "Night shift"))["result"]
+    hass.config_entries.async_update_entry(legacy, unique_id="light.lamp")
+    assert (await _flow(hass, "light.lamp", " NIGHT  SHIFT "))["reason"] == "already_configured"
+    second = (await _flow(hass, "light.lamp", "Morning: show"))["result"]
+    grouped = (await _flow(hass, "light.outer", "Group"))["result"]
+    unrelated = (await _flow(hass, "light.unrelated", "Night shift"))["result"]
+    assert second.unique_id == "light.lamp:morning: show"
+    assert second.data["settings"]["enabled"] is False
+
+    async with ClientSession(base_url=f"http://127.0.0.1:{hass.http.server_port}") as client:
+        admin = await _auth(hass, client, GROUP_ID_ADMIN)
+        async def save(command_id, entry, **changes):
+            return await _command(admin, command_id, "save", entry_id=entry.entry_id, settings=changes)
+
+        overnight = {"start": 23 * 60, "end": 60, "duration": 0, "enabled": True}
+        saved = await save(1, legacy, **overnight)
+        assert saved["success"]
+        expected = {
+            "start": int(datetime(2026, 2, 1, 22, tzinfo=UTC).timestamp() * 1000),
+            "end": int(datetime(2026, 2, 2, 0, tzinfo=UTC).timestamp() * 1000),
+        }
+        expected["steps"] = [[expected["start"], 0], [expected["end"], 7200]]
+        assert saved["result"]["active_window"] == expected
+        for index, (entry, start) in enumerate(((second, 45), (second, 60), (grouped, 0)), 2):
+            result = await save(index, entry, start=start, end=120, duration=0, enabled=True)
+            assert result["error"]["code"] == "schedule_conflict"
+            assert '"Night shift"' in result["error"]["message"]
+            assert entry.data["settings"]["enabled"] is False
+        assert (await save(5, grouped, **{**overnight, "enabled": False}))["success"]
+        assert (await save(6, unrelated, **overnight))["success"]
+        assert (await save(7, second, start=61, end=120, duration=0, enabled=True))["success"]
+        assert (await save(8, legacy, end=61))["error"]["code"] == "schedule_conflict"
+        assert (await save(9, legacy, end="60"))["error"]["code"] == "invalid_settings"
+        assert legacy.unique_id == "light.lamp"
+        assert legacy.data["settings"]["end_minute"] == 60
+        assert legacy.runtime_data.settings.end_minute == 60
+
+        clock.now = datetime(2026, 2, 2, 1, tzinfo=zone)  # Exact final-off deadline.
+        reread = await _command(admin, 10, "list")
+        records = {record["entry_id"]: record for record in reread["result"]}
+        window = records[legacy.entry_id]["active_window"]
+        assert window["start"] == expected["start"] + 86_400_000
+        assert window["end"] == expected["end"] + 86_400_000
+        assert window["steps"] == [[window["start"], 0], [window["end"], 7200]]
+        assert records[grouped.entry_id]["active_window"] is None
+        await admin.close()
+
+
+@pytest.mark.asyncio
+async def test_active_window_steps_match_spring_forward_scheduler(hass, monkeypatch):
+    zone = ZoneInfo("Europe/Paris")
+    now = datetime(2026, 3, 29, 1, 45, tzinfo=zone)
+    monkeypatch.setattr(
+        light_ramps, "dt_util", SimpleNamespace(DEFAULT_TIME_ZONE=zone, now=lambda: now)
+    )
+    scheduled = []
+
+    def track(hass, action, point):
+        scheduled.append(point)
+        return lambda: None
+
+    monkeypatch.setattr(light_ramps, "async_track_point_in_utc_time", track)
+    _light(hass, "light.lamp")
+    entry = (await _flow(hass, "light.lamp", "Spring"))["result"]
+
+    def epoch_ms(hour, minute=0, second=0):
+        return int(datetime(2026, 3, 29, hour, minute, second, tzinfo=UTC).timestamp() * 1000)
+
+    async with ClientSession(base_url=f"http://127.0.0.1:{hass.http.server_port}") as client:
+        admin = await _auth(hass, client, GROUP_ID_ADMIN)
+        saved = await _command(
+            admin, 1, "save", entry_id=entry.entry_id,
+            settings={"start": 60, "end": 240, "duration": 90, "steps": 5, "enabled": True},
+        )
+        assert saved["success"]
+        window = saved["result"]["active_window"]
+        assert window == {
+            "start": epoch_ms(0),
+            "end": epoch_ms(2),
+            "steps": [
+                [epoch_ms(0), 0],
+                [epoch_ms(0, 22, 30), 1350],
+                [epoch_ms(0, 45), 2700],
+                [epoch_ms(1), 6480],  # Last of the steps in the missing 02:00 hour.
+                [epoch_ms(1, 6), 7560],
+                [epoch_ms(1, 24), 8640],
+                [epoch_ms(1, 42), 9720],
+                [epoch_ms(2), 10800],  # Final off.
+            ],
+        }
+        now_ms = int(now.timestamp() * 1000)
+        assert max(offset for instant, offset in window["steps"] if instant <= now_ms) == 2700
+        assert min(instant for instant, _ in window["steps"] if instant > now_ms) == epoch_ms(1)
+        assert scheduled == [datetime(2026, 3, 29, 1, tzinfo=UTC)]
+        assert (await _command(admin, 2, "list"))["result"] == [saved["result"]]
+
+        await hass.config_entries.async_set_disabled_by(entry.entry_id, ConfigEntryDisabler.USER)
+        disabled = (await _command(admin, 3, "list"))["result"][0]
+        assert disabled == {**saved["result"], "active_window": None}
+        await admin.close()
+
+
+@pytest.mark.asyncio
+async def test_runtime_off_wins_when_dst_compresses_two_schedule_boundaries(hass, monkeypatch):
+    zone = ZoneInfo("Europe/Paris")
+    start = datetime(2026, 3, 29, 1, 45, tzinfo=zone)
+    clock = SimpleNamespace(now=start)
+    monkeypatch.setattr(
+        light_ramps, "dt_util", SimpleNamespace(DEFAULT_TIME_ZONE=zone, now=lambda: clock.now)
+    )
+    timers = []
+
+    def track(hass, action, point):
+        timers.append((action, point))
+        return lambda: None
+
+    monkeypatch.setattr(light_ramps, "async_track_point_in_utc_time", track)
+    _light(hass, "light.lamp")
+    early = (await _flow(hass, "light.lamp", "Early"))["result"]
+    later = (await _flow(hass, "light.lamp", "Later"))["result"]
+    early.runtime_data.replace(light_ramps.Settings(
+        enabled=True, start_minute=60, end_minute=140, duration_minutes=0
+    ))
+    later.runtime_data.replace(light_ramps.Settings(
+        enabled=True, start_minute=160, end_minute=240, duration_minutes=0
+    ))
+    calls = []
+
+    @callback
+    def record(call):
+        calls.append(call.service)
+
+    hass.services.async_register("light", "turn_on", record)
+    hass.services.async_register("light", "turn_off", record)
+    assert len(timers) == 2
+    both = datetime(2026, 3, 29, 3, tzinfo=zone)
+    clock.now = both
+    for action, point in reversed(timers.copy()):
+        assert point == both
+        action(point)
+    await hass.async_block_till_done()
+    assert calls == ["turn_off"]
 
 
 @pytest.mark.asyncio

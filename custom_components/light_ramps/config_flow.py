@@ -1,6 +1,7 @@
 """Create a disabled Light Ramps schedule for an existing light or light group."""
 
 from typing import Any
+from unicodedata import normalize
 
 import voluptuous as vol
 from homeassistant import config_entries
@@ -23,8 +24,12 @@ _SCHEMA = vol.Schema(
 )
 
 
+def _normalized_name(name: str) -> str:
+    return " ".join(normalize("NFKC", name).casefold().split())
+
+
 class LightRampsConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
-    """Set up one named schedule; repeat to configure another light."""
+    """Set up one named schedule; repeat for another window or light."""
 
     VERSION = 1
 
@@ -41,8 +46,18 @@ class LightRampsConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             if not self._target_exists(target):
                 errors[ATTR_ENTITY_ID] = "invalid_light"
             if not errors:
-                await self.async_set_unique_id(target)
+                normalized = _normalized_name(name)
+                # Entity IDs cannot contain ':', so any name can follow it safely.
+                await self.async_set_unique_id(f"{target}:{normalized}")
                 self._abort_if_unique_id_configured()
+                # Older entries use just the target as their unique ID. Keep
+                # those IDs untouched, but still reserve their names.
+                if any(
+                    entry.data.get(ATTR_ENTITY_ID) == target
+                    and _normalized_name(entry.title) == normalized
+                    for entry in self._async_current_entries()
+                ):
+                    return self.async_abort(reason="already_configured")
                 return self.async_create_entry(
                     title=name,
                     data={ATTR_ENTITY_ID: target, CONF_SETTINGS: Settings().to_dict()},
