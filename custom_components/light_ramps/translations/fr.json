@@ -1,0 +1,22 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Ajouter une programmation d’éclairage",
+        "description": "Choisissez une lampe ou un groupe de lampes existant. La programmation est désactivée par défaut ; utilisez la carte Light Ramps du tableau de bord pour la modifier et l’activer.",
+        "data": {
+          "name": "Nom de la programmation",
+          "entity_id": "Lampe ou groupe de lampes"
+        }
+      }
+    },
+    "error": {
+      "invalid_name": "Saisissez un nom de programmation de 100 caractères au maximum.",
+      "invalid_light": "Choisissez une lampe ou un groupe de lampes existant."
+    },
+    "abort": {
+      "already_configured": "Une programmation existe déjà pour cette lampe ou ce groupe de lampes.",
+      "already_in_progress": "Une programmation est déjà en cours de configuration pour cette lampe ou ce groupe de lampes."
+    }
+  }
+}

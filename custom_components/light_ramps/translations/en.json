@@ -1,0 +1,22 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Add a light schedule",
+        "description": "Choose an existing light or light group. The schedule starts disabled; edit and enable it using the Light Ramps dashboard card.",
+        "data": {
+          "name": "Schedule name",
+          "entity_id": "Light or light group"
+        }
+      }
+    },
+    "error": {
+      "invalid_name": "Enter a schedule name of up to 100 characters.",
+      "invalid_light": "Choose an existing light or light group."
+    },
+    "abort": {
+      "already_configured": "There is already a schedule for this light or light group.",
+      "already_in_progress": "A schedule for this light or light group is already being configured."
+    }
+  }
+}

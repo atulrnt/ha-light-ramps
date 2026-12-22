@@ -1,0 +1,334 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Light Ramps card — isolated browser tests</title>
+<style>
+  body { font: 16px system-ui, sans-serif; margin: 0; }
+  #fixture { margin: 0 auto; max-width: 100%; }
+  #results { white-space: pre-wrap; }
+</style>
+<!-- Open this file in a browser. All Home Assistant calls are recorded mocks. -->
+<script src="../../custom_components/light_ramps/www/light-ramps-card.js"></script>
+<div id="fixture"></div>
+<pre id="results" role="status">Running…</pre>
+<script>
+  const base = {
+    start: 540, end: 1020, duration: 60, steps: 6, brightness: 40, curve: 'linear', enabled: false,
+    mode: 'brightness', start_kelvin: null, end_kelvin: null, start_rgb: null, end_rgb: null,
+  };
+  const full = { temperature: true, rgb: true, min_kelvin: 2202, max_kelvin: 6535 };
+  const plain = { temperature: false, rgb: false, min_kelvin: null, max_kelvin: null };
+  const entry = (entry_id, title, capabilities, settings = {}) => ({
+    entry_id, title, capabilities, settings: { ...base, ...settings },
+  });
+  const records = [entry('a', 'Entry <b>A</b>', full), entry('b', 'Entry B', plain, { brightness: 20 })];
+  const fixture = document.querySelector('#fixture');
+  const results = document.querySelector('#results');
+  const tests = [];
+  const test = (name, fn) => tests.push([name, fn]);
+  function assert(value, message) { if (!value) throw new Error(message); }
+  function equal(actual, expected) {
+    assert(JSON.stringify(actual) === JSON.stringify(expected), `Expected ${JSON.stringify(expected)}, got ${JSON.stringify(actual)}`);
+  }
+  const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
+  const options = (select) => [...select.options].map((item) => item.value);
+  const edits = (el, value, type = 'input') => {
+    el.value = value;
+    el.dispatchEvent(new Event(type, { bubbles: true }));
+  };
+  async function mount(config = {}, overrides = {}) {
+    const calls = [];
+    const hass = {
+      user: { id: 'mock-admin', is_admin: true }, locale: { language: 'en' },
+      async callWS(message) {
+        calls.push(structuredClone(message));
+        if (message.type === 'light_ramps/list') return overrides.list ? overrides.list() : structuredClone(records);
+        if (message.type === 'light_ramps/save' && overrides.save) return overrides.save(message);
+        throw new Error(`Unexpected call ${message.type}`);
+      },
+      ...overrides.hass,
+    };
+    const card = document.createElement('light-ramps-card');
+    fixture.style.width = '355px';
+    if (overrides.append) fixture.append(card);
+    else fixture.replaceChildren(card);
+    card.setConfig({ type: 'custom:light-ramps-card', ...config });
+    card.hass = hass;
+    await tick();
+    const get = (id) => card.shadowRoot.getElementById(id);
+    return { card, hass, get, calls, status: () => get('status').textContent };
+  }
+
+  test('registration, pinned entry, and capability and range limits', async () => {
+    const { card, get, calls } = await mount({ entry_id: 'a' });
+    equal(calls, [{ type: 'light_ramps/list' }]);
+    equal(get('title').textContent, 'Entry <b>A</b>');
+    equal(get('title').childElementCount, 0);
+    assert(get('entryRow').hidden && get('save').disabled && get('temperature').hidden && get('rgb').hidden, 'Initial controls');
+    equal(options(get('mode')), ['brightness', 'temperature', 'rgb']);
+    equal(options(get('curve')), ['linear', 'smooth', 'gentle', 'quick']);
+    for (const [id, min, max, step] of [['start', 0, 1439, 1], ['end', 0, 1439, 1], ['duration', 0, 120, 10],
+      ['steps', 1, 60, 1], ['brightness', 1, 100, 1], ['start_kelvin', 2202, 6535, 1]]) {
+      equal([get(id).min, get(id).max, get(id).step], [min, max, step].map(String));
+    }
+    assert(get('start_kelvin').style.getPropertyValue('--track').startsWith('linear-gradient'), 'Missing Kelvin track');
+    card.setConfig({ entry_id: 'b' });
+    equal(options(get('mode')), ['brightness']);
+    assert(get('modeRow').hidden && get('temperature').hidden && get('rgb').hidden, 'Unsupported controls visible');
+    card.setConfig({ entry_id: 'missing' });
+    assert(get('settings').hidden && get('status').textContent.includes('not found'), 'Missing entry should not fall back');
+  });
+
+  test('per-entry drafts, HA churn, and language changes keep live controls intact', async () => {
+    const { card, hass, get, calls } = await mount();
+    assert(!get('entryRow').hidden, 'Expected a schedule selector');
+    const brightness = get('brightness');
+    brightness.focus();
+    edits(brightness, 95);
+    for (let i = 0; i < 10; i++) card.hass = { ...hass, states: { mock: i } };
+    assert(card.shadowRoot.activeElement === brightness && get('brightness') === brightness, 'Focus/control replaced after HA update');
+    equal(brightness.value, '95');
+    card.hass = { ...hass, locale: { language: 'fr-CA' } };
+    equal(get('save').textContent, 'Valider les réglages');
+    edits(get('entry'), 'b', 'change');
+    edits(get('brightness'), 33);
+    edits(get('entry'), 'a', 'change');
+    equal(get('brightness').value, '95');
+    edits(get('entry'), 'b', 'change');
+    equal(get('brightness').value, '33');
+    equal(calls, [{ type: 'light_ramps/list' }]);
+  });
+
+  test('exact graph, zero duration, one step, midnight, and invalid window', async () => {
+    const { get, calls, status } = await mount({}, {
+      list: () => [entry('overnight', 'Overnight', plain, { start: 1320, end: 120, steps: 2, brightness: 100 })],
+    });
+    const path = () => get('profile').getAttribute('d');
+    assert(parseFloat(get('periodA').style.width) > 0 && parseFloat(get('periodB').style.width) > 0, 'Midnight rail not split');
+    assert(get('phase').textContent.includes('midnight'), 'Overnight label');
+    equal(path(), 'M0 55 H4.00 V29.50 H77.00 V4.00 H223.00 V4.00 H259.50 V29.50 H296.00 V55.00 H300');
+    for (const [curve, start] of [['smooth', '29.50'], ['gentle', '42.25'], ['quick', '16.75']]) {
+      edits(get('curve'), curve, 'change');
+      assert(path().startsWith(`M0 55 H4.00 V${start}`) && path().endsWith(`H259.50 V${start} H296.00 V55.00 H300`), curve);
+    }
+    edits(get('steps'), 1);
+    equal(path(), 'M0 55 H4.00 V4.00 H296.00 V55.00 H300');
+    edits(get('steps'), 2);
+    edits(get('duration'), 0);
+    equal(path(), 'M0 55 H4.00 V4.00 H296.00 V55.00 H300');
+    edits(get('duration'), 20);
+    edits(get('endTime'), '22:10');
+    equal(get('end').value, '1330');
+    assert(get('save').disabled && status().includes('fit inside') && !path(), 'Overlap allowed');
+    edits(get('end'), 1320);
+    equal(get('endTime').value, '22:00');
+    assert(get('save').disabled && status().includes('different') && !path(), 'Equal start and end allowed');
+    edits(get('endTime'), '');
+    assert(get('save').disabled && status().includes('valid start'), 'Blank time allowed');
+    get('save').click();
+    equal(calls.length, 1);
+  });
+
+  test('only explicit save sends settings; RGB/Kelvin values and server readback', async () => {
+    let complete;
+    const { card, hass, get, calls, status } = await mount({}, {
+      save: (message) => new Promise((resolve) => {
+        complete = () => resolve(entry(message.entry_id, 'Canonical title', full, { ...message.settings, brightness: 45 }));
+      }),
+    });
+    edits(get('mode'), 'temperature', 'change');
+    assert(!get('temperature').hidden && get('rgb').hidden, 'Temperature panels');
+    equal([get('start_kelvin').value, get('end_kelvin').value], ['2202', '6535']);
+    edits(get('end_kelvin'), 5001);
+    edits(get('mode'), 'rgb', 'change');
+    assert(get('temperature').hidden && !get('rgb').hidden, 'RGB panels');
+    edits(get('start_rgb'), '#1256ff');
+    edits(get('end_rgb'), '#abcdef');
+    get('enabled').click();
+    equal(calls.length, 1);
+    assert(!get('save').disabled, 'Valid changes not writable');
+    get('save').click();
+    card.hass = { ...hass, states: {} };
+    get('save').click();
+    assert(get('entry').disabled && get('save').disabled, 'In-flight controls not disabled');
+    equal(calls, [{ type: 'light_ramps/list' }, { type: 'light_ramps/save', entry_id: 'a', settings: {
+      enabled: true, mode: 'rgb', start_kelvin: 2202, end_kelvin: 5001,
+      start_rgb: [18, 86, 255], end_rgb: [171, 205, 239],
+    } }]);
+    complete();
+    await tick();
+    equal(get('brightness').value, '45');
+    equal(get('title').textContent, 'Canonical title');
+    assert(get('save').disabled && status() === 'Settings saved.', 'Server readback not reflected');
+  });
+
+  test('a stale card saves only its edit and adopts the merged settings', async () => {
+    const color = { mode: 'rgb', start_rgb: [18, 86, 255], end_rgb: [171, 205, 239] };
+    let server = entry('a', 'Entry A', full, { enabled: true, ...color });
+    const ws = {
+      list: () => [structuredClone(server)],
+      save: ({ settings }) => {
+        server = { ...server, settings: { ...server.settings, ...settings } };
+        return structuredClone(server);
+      },
+    };
+    const first = await mount({ entry_id: 'a' }, ws);
+    const second = await mount({ entry_id: 'a' }, { ...ws, append: true });
+    edits(second.get('brightness'), 65);
+    edits(second.get('start_rgb'), '#1256fe');
+    edits(second.get('start_rgb'), '#1256ff'); // Reverting an RGB field leaves it untouched.
+    first.get('enabled').click();
+    edits(first.get('curve'), 'gentle', 'change');
+    first.get('save').click();
+    await tick();
+    equal(first.calls[1].settings, { curve: 'gentle', enabled: false });
+    assert(second.get('enabled').checked, 'Second card should still have its stale view');
+    second.get('save').click();
+    await tick();
+    equal(second.calls[1].settings, { brightness: 65 });
+    equal(server.settings, { ...base, brightness: 65, curve: 'gentle', ...color });
+    assert(!second.get('enabled').checked && second.get('save').disabled, 'Merged settings not reflected');
+    equal(second.get('curve').value, 'gentle');
+    edits(second.get('steps'), 5);
+    second.get('save').click();
+    await tick();
+    equal(second.calls[2].settings, { steps: 5 });
+  });
+
+  test('disabling an offline lamp does not require its RGB capabilities', async () => {
+    const offline = { ...plain, temperature: null, rgb: null };
+    const color = { mode: 'rgb', start_rgb: [18, 86, 255], end_rgb: [171, 205, 239] };
+    const enabled = entry('a', 'Entry A', offline, { enabled: true, ...color });
+    const { get, calls, status } = await mount({ entry_id: 'a' }, {
+      list: () => [enabled],
+      save: ({ settings }) => entry('a', 'Entry A', plain, { ...enabled.settings, ...settings }),
+    });
+    assert(get('save').disabled && get('rgb').hidden, 'Unsupported profile should not be editable');
+    get('enabled').click();
+    assert(!get('save').disabled, 'Cannot disable schedule while capabilities are unavailable');
+    get('save').click();
+    await tick();
+    equal(calls[1].settings, { enabled: false });
+    assert(!get('enabled').checked && get('save').disabled && status() === 'Settings saved.', 'Disable not reflected');
+    get('enabled').click();
+    assert(get('save').disabled && status().includes('supported lighting mode'), 'Re-enabling unsupported RGB was allowed');
+  });
+
+  test('narrowed Kelvin bounds allow disabling, not editing an invalid color profile', async () => {
+    const narrower = { ...full, min_kelvin: 2700, max_kelvin: 5000 };
+    let server = entry('a', 'Entry A', narrower, {
+      enabled: true, mode: 'temperature', start_kelvin: 2202, end_kelvin: 6000,
+    });
+    const { get, calls, status } = await mount({ entry_id: 'a' }, {
+      list: () => [server],
+      save: ({ settings }) => {
+        server = { ...server, settings: { ...server.settings, ...settings } };
+        return server;
+      },
+    });
+    get('enabled').click();
+    assert(!get('save').disabled, 'Changed bounds prevented disabling the untouched profile');
+    get('save').click();
+    await tick();
+    equal(calls[1].settings, { enabled: false });
+    equal([server.settings.start_kelvin, server.settings.end_kelvin], [2202, 6000]);
+    get('enabled').click();
+    assert(get('save').disabled, 'Out-of-range profile could be re-enabled');
+    get('enabled').click();
+    edits(get('start_kelvin'), 3000);
+    assert(get('save').disabled && status().includes('supported lighting mode'), 'Invalid color edit allowed on disabled profile');
+    get('save').click();
+    equal(calls.length, 2);
+    edits(get('end_kelvin'), 4500);
+    assert(!get('save').disabled, 'Valid color edit not allowed on disabled profile');
+    get('save').click();
+    await tick();
+    equal(calls[2].settings, { start_kelvin: 3000, end_kelvin: 4500 });
+  });
+
+  test('read-only, rejected saves, and user change cannot silently discard or leak drafts', async () => {
+    let fail = { code: 'internal_error' };
+    const { card, hass, get, calls, status } = await mount({}, { save: async () => { throw fail; } });
+    card.hass = { ...hass, user: { ...hass.user, is_admin: false } };
+    assert(get('brightness').disabled && get('save').disabled, 'Non-admin can edit or save');
+    get('save').click();
+    equal(calls.length, 1);
+    card.hass = hass;
+    edits(get('brightness'), 77);
+    get('save').click();
+    await tick();
+    equal(get('brightness').value, '77');
+    assert(!get('save').disabled && status().includes('still here'), 'Failed save lost draft or retry');
+    fail = { code: 'unauthorized' };
+    get('save').click();
+    await tick();
+    card.hass = { ...hass, states: {} };
+    equal(get('brightness').value, '77');
+    assert(get('save').disabled && status().includes('denied permission'), 'Unauthorized save was not locked');
+    card.hass = { ...hass, user: { id: 'another-admin', is_admin: true } };
+    await tick();
+    equal(get('brightness').value, '40');
+    equal(calls.map((call) => call.type), ['light_ramps/list', 'light_ramps/save', 'light_ramps/save', 'light_ramps/list']);
+  });
+
+  test('initial list errors and permission denial are recoverable', async () => {
+    let fail = true;
+    const { get, status, calls } = await mount({}, { list: () => {
+      if (fail) throw { code: 'offline' };
+      return [];
+    } });
+    assert(!get('retry').hidden && get('settings').hidden && status().includes('Could not load'), 'Load retry not offered');
+    fail = false;
+    get('retry').click();
+    await tick();
+    equal(calls.length, 2);
+    assert(get('retry').hidden && get('settings').hidden && status().includes('No light ramp'), 'Empty list not reflected');
+    const denied = await mount({}, { hass: { user: { id: 'non-admin', is_admin: false } }, list: () => {
+      throw { code: 'unauthorized' };
+    } });
+    assert(denied.get('retry').hidden && denied.get('save').disabled && denied.status().includes('administrators'), 'List denial ignored');
+  });
+
+  test('responsive layout and two independently hit-testable native thumbs', async () => {
+    const { card, get } = await mount({ entry_id: 'a' });
+    edits(get('mode'), 'temperature', 'change');
+    const check = (width) => {
+      fixture.style.width = `${width}px`;
+      get('timeline').scrollIntoView({ block: 'center' });
+      const root = card.getBoundingClientRect();
+      const body = get('settings').closest('.body');
+      assert(body.scrollWidth <= root.width, `Horizontal overflow at ${width}px`);
+      for (const id of ['start', 'end']) {
+        const thumb = get(id);
+        const { left, top, width: w, height: h } = thumb.getBoundingClientRect();
+        const x = left + 10 + (w - 20) * thumb.valueAsNumber / 1439;
+        assert(card.shadowRoot.elementFromPoint(x, top + h / 2) === thumb, `${id} not independently hit-testable at ${width}px`);
+      }
+      const stacked = get('end_kelvin').getBoundingClientRect().top > get('start_kelvin').getBoundingClientRect().top;
+      if (root.width === width) equal(stacked, width <= 420);
+    };
+    check(320);
+    check(560);
+    fixture.style.width = '355px';
+    get('start').scrollIntoView();
+  });
+
+  (async () => {
+    const output = [];
+    let passed = 0;
+    for (const [name, run] of tests) {
+      try {
+        await run();
+        output.push(`PASS ${name}`);
+        passed++;
+      } catch (error) {
+        output.push(`FAIL ${name}: ${error.message}`);
+        console.error(error);
+      }
+    }
+    results.textContent = `${passed}/${tests.length} passed\n${output.join('\n')}`;
+    results.dataset.done = 'true';
+    document.title = `Light Ramps card — ${passed}/${tests.length} passed`;
+  })();
+</script>

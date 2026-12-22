@@ -1,0 +1,534 @@
+(() => {
+  'use strict';
+
+  const TAG = 'light-ramps-card';
+  const DAY = 1440;
+  const CURVES = {
+    linear: (t) => t,
+    smooth: (t) => t * t * (3 - 2 * t),
+    gentle: (t) => t * t,
+    quick: (t) => t * (2 - t),
+  };
+  const FIELDS = [
+    'start', 'end', 'duration', 'steps', 'brightness', 'curve', 'enabled',
+    'mode', 'start_kelvin', 'end_kelvin', 'start_rgb', 'end_rgb',
+  ];
+  const COLOR_FIELDS = { brightness: [], temperature: ['start_kelvin', 'end_kelvin'], rgb: ['start_rgb', 'end_rgb'] };
+  const RANGES = ['start', 'end', 'duration', 'steps', 'brightness', 'start_kelvin', 'end_kelvin'];
+  const EN = {
+    title: 'Light ramps', subtitle: 'Lighting schedule', entry: 'Schedule', enabled: 'Enabled',
+    start: 'Start lighting', end: 'Lights fully off', preview: 'Brightness profile',
+    graph: 'Preview of stepped brightness at the start and end of the schedule',
+    duration: 'Ramp duration', steps: 'Steps per ramp', curve: 'Brightness curve',
+    linear: 'Linear', smooth: 'S-curve', gentle: 'Gentle start', quick: 'Quick start',
+    mode: 'Lighting mode', brightness: 'Target brightness', brightnessMode: 'Brightness only',
+    temperature: 'Color temperature', rgb: 'RGB color', start_kelvin: 'Starting temperature',
+    end_kelvin: 'Target temperature', start_rgb: 'Starting color', end_rgb: 'Target color',
+    save: 'Save settings', saved: 'Settings saved.', changed: 'Unsaved changes.',
+    loading: 'Loading schedules…', saving: 'Saving settings…', retry: 'Retry',
+    empty: 'No light ramp schedules are available.', missing: 'The configured schedule was not found.',
+    loadError: 'Could not load schedules.', saveError: 'Could not save settings. Your changes are still here.',
+    readOnly: 'Only Home Assistant administrators can save settings.',
+    listDenied: 'Only Home Assistant administrators can access lighting schedules.',
+    forbidden: 'Home Assistant denied permission to save. Your changes are still here.',
+    equal: 'Choose different start and end times.', overlap: 'Both ramps must fit inside the scheduled window.',
+    invalid: 'Check the settings and choose a supported lighting mode.',
+    badTime: 'Enter valid start and end times.', badProfile: 'Adjust the window or ramp settings to see a preview.',
+    direct: 'Direct on and off, without intermediate steps.', directDuration: '0 min · direct',
+    phase: (peak, fall) => `Target at ${peak} · ramp down from ${fall}`,
+    midnight: 'crosses midnight',
+  };
+  const FR = {
+    title: 'Rampes lumineuses', subtitle: 'Cycle d’éclairage', entry: 'Cycle', enabled: 'Activé',
+    start: 'Allumage', end: 'Extinction complète', preview: 'Profil d’intensité',
+    graph: 'Aperçu de la montée et de la descente par paliers',
+    duration: 'Durée de rampe', steps: 'Paliers par rampe', curve: 'Courbe d’intensité',
+    linear: 'Linéaire', smooth: 'Courbe en S', gentle: 'Départ doux', quick: 'Départ rapide',
+    mode: 'Mode d’éclairage', brightness: 'Intensité cible', brightnessMode: 'Intensité seule',
+    temperature: 'Température de couleur', rgb: 'Couleur RVB', start_kelvin: 'Temp. de départ',
+    end_kelvin: 'Temp. cible', start_rgb: 'Couleur de départ', end_rgb: 'Couleur cible',
+    save: 'Valider les réglages', saved: 'Réglages enregistrés.', changed: 'Modifications non enregistrées.',
+    loading: 'Chargement des cycles…', saving: 'Enregistrement des réglages…', retry: 'Réessayer',
+    empty: 'Aucun cycle d’éclairage disponible.', missing: 'Le cycle configuré est introuvable.',
+    loadError: 'Impossible de charger les cycles.', saveError: 'Échec de l’enregistrement. Vos modifications sont conservées.',
+    readOnly: 'Seuls les administrateurs de Home Assistant peuvent enregistrer les réglages.',
+    listDenied: 'Seuls les administrateurs de Home Assistant peuvent accéder aux cycles d’éclairage.',
+    forbidden: 'Home Assistant a refusé l’enregistrement. Vos modifications sont conservées.',
+    equal: 'Choisissez deux horaires différents.', overlap: 'Les deux rampes doivent tenir dans la plage horaire.',
+    invalid: 'Vérifiez les réglages et choisissez un mode d’éclairage compatible.',
+    badTime: 'Saisissez des horaires valides.', badProfile: 'Corrigez la plage ou les réglages pour afficher un aperçu.',
+    direct: 'Allumage et extinction sans palier intermédiaire.', directDuration: '0 min · direct',
+    phase: (peak, fall) => `Cible à ${peak} · descente à ${fall}`,
+    midnight: 'passe minuit',
+  };
+
+  const inRange = (v, min, max) => Number.isInteger(v) && v >= min && v <= max;
+  const validRgb = (v) => Array.isArray(v) && v.length === 3 && [...v].every((x) => inRange(x, 0, 255));
+  const sameValue = (a, b) => a === b || (Array.isArray(a) && Array.isArray(b)
+    && a.length === b.length && a.every((value, i) => value === b[i]));
+  const copy = (s, fields = FIELDS) => Object.fromEntries(fields.map((k) => [k, Array.isArray(s[k]) ? [...s[k]] : s[k]]));
+  const spanOf = (s) => (s.end - s.start + DAY) % DAY;
+  const hhmm = (minutes) => {
+    const m = (minutes + DAY) % DAY;
+    return `${String(Math.floor(m / 60)).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`;
+  };
+  const timeValue = (text) => /^\d{2}:\d{2}$/.test(text)
+    ? Number(text.slice(0, 2)) * 60 + Number(text.slice(3)) : null;
+  const toHex = (rgb) => `#${rgb.map((v) => v.toString(16).padStart(2, '0')).join('')}`;
+  const fromHex = (hex) => [1, 3, 5].map((i) => Number.parseInt(hex.slice(i, i + 2), 16));
+  const forbidden = (error) => ['unauthorized', 'forbidden'].includes(error?.code);
+  const validRecord = (record) => typeof record?.entry_id === 'string'
+    && record.settings && typeof record.settings === 'object' && record.capabilities && typeof record.capabilities === 'object';
+
+  function temperatureBounds(caps) {
+    const { min_kelvin: min, max_kelvin: max } = caps;
+    return caps.temperature === true && Number.isInteger(min) && Number.isInteger(max) && min > 0 && max >= min
+      ? { min, max } : null;
+  }
+
+  function availableModes(caps) {
+    return ['brightness', ...(temperatureBounds(caps) ? ['temperature'] : []), ...(caps.rgb === true ? ['rgb'] : [])];
+  }
+
+  // Approximate warm-to-cool display colors; sampled over the device's actual range.
+  function kelvinColor(kelvin) {
+    const t = Math.max(1000, Math.min(kelvin, 40000)) / 100;
+    const channels = t <= 66
+      ? [255, 99.47 * Math.log(t) - 161.12, t <= 19 ? 0 : 138.52 * Math.log(t - 10) - 305.04]
+      : [329.70 * (t - 60) ** -0.1332, 288.12 * (t - 60) ** -0.07551, 255];
+    return toHex(channels.map((c) => Math.round(Math.max(0, Math.min(c, 255)))));
+  }
+
+  function validation(s, caps, baseline) {
+    if (!inRange(s.start, 0, DAY - 1) || !inRange(s.end, 0, DAY - 1)) return 'badTime';
+    if (!spanOf(s)) return 'equal';
+    if (!inRange(s.duration, 0, 120) || s.duration % 10 || !inRange(s.steps, 1, 60)
+        || !inRange(s.brightness, 1, 100) || !Object.hasOwn(CURVES, s.curve) || typeof s.enabled !== 'boolean'
+        || !Object.hasOwn(COLOR_FIELDS, s.mode)) return 'invalid';
+    if (s.duration * 2 > spanOf(s)) return 'overlap';
+    if (COLOR_FIELDS.temperature.some((k) => (s[k] != null || s.mode === 'temperature') && !inRange(s[k], 1, Infinity))
+        || COLOR_FIELDS.rgb.some((k) => (s[k] != null || s.mode === 'rgb') && !validRgb(s[k]))) return 'invalid';
+
+    // A disabled schedule can retain its saved color profile without current lamp capabilities.
+    const colorChanged = s.mode !== baseline.mode || COLOR_FIELDS[s.mode].some((k) => !sameValue(s[k], baseline[k]));
+    if (!s.enabled && !colorChanged) return null;
+    if (!availableModes(caps).includes(s.mode)) return 'invalid';
+    if (s.mode === 'temperature') {
+      const { min, max } = temperatureBounds(caps);
+      if (!inRange(s.start_kelvin, min, max) || !inRange(s.end_kelvin, min, max)) return 'invalid';
+    }
+    return null;
+  }
+
+  function profile(s) {
+    const span = spanOf(s);
+    if (!s.duration || s.steps === 1) return [[0, s.brightness], [span, 0]];
+    const { duration: d, steps: n } = s;
+    const level = (i) => s.brightness * CURVES[s.curve](i / n);
+    const rise = Array.from({ length: n }, (_, i) => [d * i / (n - 1), level(i + 1)]);
+    const fall = Array.from({ length: n }, (_, i) => [span - d + d * i / n, level(n - i)]);
+    return [...rise, ...fall, [span, 0]];
+  }
+
+  const range = (id, min, max, step = 1, css = '') => `<input id="${id}" type="range" min="${min}" max="${max}" step="${step}" class="${css}">`;
+  const slider = (id, min, max, step, css) => `<div class="slider">
+    <div class="row"><label for="${id}" data-text="${id}"></label><output id="${id}Value" for="${id}"></output></div>
+    ${range(id, min, max, step, css)}</div>`;
+  const selectRow = (id, items = []) => `<div class="row choice" id="${id}Row">
+    <label for="${id}" data-text="${id}"></label><select id="${id}">${items.map((item) => `<option value="${item}" data-text="${item}"></option>`).join('')}</select></div>`;
+  const timeInput = (id) => `<div><label id="${id}Label" for="${id}Time" data-text="${id}"></label>
+    <input id="${id}Time" type="time" step="60" required></div>`;
+
+  const TEMPLATE = `
+    <style>
+      :host{display:block;min-width:0;color:var(--primary-text-color,#202124);font:inherit}
+      *,*::before,*::after{box-sizing:border-box}
+      [hidden]{display:none!important}
+      ha-card{display:block;container-type:inline-size;background:var(--ha-card-background,var(--card-background-color,#fff));
+        --lr-line:var(--divider-color,#d7dcdf);--lr-muted:var(--secondary-text-color,#50565a);
+        --lr-accent:var(--primary-color,#007b9e);--lr-sun:var(--warning-color,#c2781f);
+        --lr-inset:var(--secondary-background-color,#f3f5f6);--lr-thumb-border:var(--card-background-color,#fff)}
+      .body{padding:20px;line-height:1.45}
+      .eyebrow{font-size:.72rem;letter-spacing:.13em;text-transform:uppercase;color:var(--lr-muted);font-weight:750}
+      h2{margin:.12em 0 .45em;font-size:1.65rem;line-height:1.2;overflow-wrap:anywhere}
+      small,#status{color:var(--lr-muted)}
+      .row,.ticks,.ends{display:flex;justify-content:space-between;align-items:center;gap:8px 12px}
+      .row{margin-top:12px;font-weight:650}
+      .row label{min-width:0;overflow-wrap:anywhere}
+      output,.ends input{font-variant-numeric:tabular-nums;font-weight:700;white-space:nowrap}
+      .ends{margin-top:12px;align-items:start}
+      .ends>div{min-width:0}
+      .ends>div:last-child{text-align:end}
+      .ends label{display:block;font-size:.81rem;color:var(--lr-muted)}
+      .ends input{font-size:1.08rem;max-width:100%;min-height:34px;padding:2px 4px;color:inherit}
+      input,select,button{font:inherit;color:inherit}
+      input[type=time],select,input[type=color]{border:1px solid var(--lr-line);border-radius:8px;background:var(--lr-inset)}
+      select{min-width:0;max-width:60%;padding:6px;min-height:34px;text-overflow:ellipsis}
+      .timeline{height:44px;position:relative;margin:3px 0 0;direction:ltr}
+      .rail{position:absolute;inset:18px 10px auto;height:8px;border-radius:20px;background:var(--lr-line);overflow:hidden}
+      .period{position:absolute;height:100%;background:var(--lr-accent)}
+      input[type=range]{appearance:none;display:block;width:100%;margin:0;height:42px;background:transparent;
+        accent-color:var(--lr-accent);cursor:pointer}
+      input[type=range]::-webkit-slider-runnable-track{height:8px;border-radius:20px;background:var(--track,var(--lr-line))}
+      input[type=range]::-moz-range-track{height:8px;border-radius:20px;background:var(--track,var(--lr-line))}
+      input[type=range]::-webkit-slider-thumb{appearance:none;pointer-events:auto;background:var(--thumb,var(--lr-accent));
+        border:2px solid var(--lr-thumb-border);box-shadow:0 0 0 1px var(--thumb,var(--lr-accent));
+        height:20px;width:20px;border-radius:50%;margin-top:-6px}
+      input[type=range]::-moz-range-thumb{pointer-events:auto;background:var(--thumb,var(--lr-accent));
+        border:2px solid var(--lr-thumb-border);box-shadow:0 0 0 1px var(--thumb,var(--lr-accent));
+        height:16px;width:16px;border-radius:50%}
+      input[type=range]:disabled{cursor:default}
+      input[type=range]:disabled::-webkit-slider-thumb{pointer-events:none}
+      input[type=range]:disabled::-moz-range-thumb{pointer-events:none}
+      input:focus-visible,select:focus-visible,button:focus-visible{outline:2px solid var(--lr-accent);outline-offset:3px}
+      .timeline input{position:absolute;inset:1px 0 auto;pointer-events:none;touch-action:none;--track:transparent}
+      .timeline input:focus{z-index:2}
+      #end{--thumb:var(--lr-sun)}
+      .timeline.coincident #start{top:-9px}
+      .timeline.coincident #end{top:11px}
+      .ticks{direction:ltr;font-size:.75rem;color:var(--lr-muted)}
+      .preview{margin:15px 0 2px;padding:10px 12px;background:var(--lr-inset);border-radius:13px;border:1px solid var(--lr-line)}
+      .preview svg{width:100%;height:64px;display:block}
+      .preview path{fill:none;stroke:var(--lr-accent);stroke-width:2.5;stroke-linejoin:round;vector-effect:non-scaling-stroke}
+      hr{border:0;border-top:1px solid var(--lr-line);margin:16px 0 0}
+      .pair{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0 16px}
+      .intensity{--track:linear-gradient(90deg,var(--lr-line),var(--lr-accent))}
+      input[type=color]{width:44px;min-width:44px;height:36px;padding:3px;cursor:pointer}
+      #enabled{margin:0;width:20px;height:20px;accent-color:var(--lr-accent)}
+      button{margin-top:12px;width:100%;border:0;border-radius:12px;padding:10px;min-height:44px;
+        background:var(--lr-accent);color:var(--text-primary-color,#fff);font-weight:750;cursor:pointer}
+      button:disabled{opacity:.55;cursor:not-allowed}
+      #status{min-height:1.45em;margin:.55em 0 0;overflow-wrap:anywhere}
+      #status.error{color:var(--error-color,#b22029)}
+      @container (max-width: 420px){.body{padding:15px}.pair{grid-template-columns:1fr}}
+    </style>
+    <ha-card><div class="body">
+      <div class="eyebrow" data-text="subtitle"></div><h2 id="title"></h2>
+      ${selectRow('entry')}
+      <div id="settings" hidden>
+        <div class="row"><label for="enabled" data-text="enabled"></label><input id="enabled" type="checkbox"></div>
+        <div class="ends">${timeInput('start')}${timeInput('end')}</div>
+        <div class="timeline" id="timeline">
+          <div class="rail" aria-hidden="true"><div class="period" id="periodA"></div><div class="period" id="periodB"></div></div>
+          ${range('start', 0, DAY - 1)}${range('end', 0, DAY - 1)}
+        </div>
+        <div class="ticks" aria-hidden="true"><span>00:00</span><span>06:00</span><span>12:00</span><span>18:00</span><span>24:00</span></div>
+        <div class="preview"><div class="eyebrow" data-text="preview"></div>
+          <svg id="graph" viewBox="0 0 300 60" preserveAspectRatio="none" role="img"><path id="profile"></path></svg>
+          <small id="phase"></small>
+        </div>
+        <hr>
+        ${slider('duration', 0, 120, 10)}
+        ${slider('steps', 1, 60, 1)}
+        ${selectRow('curve', Object.keys(CURVES))}
+        ${selectRow('mode')}
+        <div class="pair" id="temperature" hidden>
+          ${slider('start_kelvin', 1000, 1000, 1, 'temperature')}${slider('end_kelvin', 1000, 1000, 1, 'temperature')}
+        </div>
+        <div class="pair" id="rgb" hidden>
+          <div class="row"><label for="start_rgb" data-text="start_rgb"></label><input id="start_rgb" type="color"></div>
+          <div class="row"><label for="end_rgb" data-text="end_rgb"></label><input id="end_rgb" type="color"></div>
+        </div>
+        ${slider('brightness', 1, 100, 1, 'intensity')}
+        <button id="save" type="button" data-text="save" disabled></button>
+      </div>
+      <button id="retry" type="button" data-text="retry" hidden></button>
+      <p id="status" role="status" aria-live="polite"></p>
+    </div></ha-card>`;
+
+  class LightRampsCard extends HTMLElement {
+    constructor() {
+      super();
+      this.attachShadow({ mode: 'open' }).innerHTML = TEMPLATE;
+      this.$ = Object.fromEntries([...this.shadowRoot.querySelectorAll('[id]')].map((el) => [el.id, el]));
+      this._records = new Map();
+      this._drafts = new Map();
+      this._generation = 0;
+      this._text = EN;
+      this._localize();
+      for (const id of RANGES) this.$[id].addEventListener('input', () => this._edit(id, this.$[id].valueAsNumber));
+      for (const id of ['start', 'end']) {
+        const time = this.$[`${id}Time`];
+        this.$[id].setAttribute('aria-labelledby', `${id}Label`);
+        time.addEventListener('input', () => this._edit(id, timeValue(time.value), time));
+      }
+      for (const id of ['curve', 'mode']) this.$[id].addEventListener('change', () => this._edit(id, this.$[id].value));
+      for (const id of ['start_rgb', 'end_rgb']) this.$[id].addEventListener('input', () => this._edit(id, fromHex(this.$[id].value)));
+      this.$.enabled.addEventListener('change', () => this._edit('enabled', this.$.enabled.checked));
+      this.$.entry.addEventListener('change', () => this._select(this.$.entry.value));
+      this.$.retry.addEventListener('click', () => this._load());
+      this.$.save.addEventListener('click', () => this._save());
+    }
+
+    static getStubConfig() { return {}; }
+
+    getCardSize() { return 11; }
+
+    setConfig(config) {
+      const id = config?.entry_id;
+      if (id !== undefined && (typeof id !== 'string' || !id.trim())) {
+        throw new Error('entry_id must be a non-empty string');
+      }
+      const changed = !this._config || this._config.entry_id !== id;
+      this._config = { entry_id: id };
+      if (changed && this._loaded) this._chooseEntry();
+      this._loadIfReady();
+    }
+
+    set hass(hass) {
+      const user = hass?.user;
+      const lang = String(hass?.locale?.language || hass?.language || 'en').split(/[-_]/)[0].toLowerCase();
+      const text = lang === 'fr' ? FR : EN;
+      const dark = hass?.themes?.darkMode;
+      if (dark !== this._dark) {
+        this._dark = dark;
+        this.$.settings.closest('.body').style.colorScheme = dark === true ? 'dark' : dark === false ? 'light' : '';
+      }
+      const userChanged = this._userId != null && user?.id != null && this._userId !== user.id;
+      const wasAdmin = this._isAdmin;
+      this._hass = hass;
+      if (user?.id != null) this._userId = user.id;
+      this._isAdmin = user?.is_admin === true;
+      if (userChanged) {
+        ++this._generation;
+        this._records.clear();
+        this._drafts.clear();
+        this._loaded = this._loading = this._saving = this._denied = false;
+        this._loadError = null;
+        this._chooseEntry();
+      } else if (wasAdmin === false && this._isAdmin) {
+        this._denied = false;
+        if (this._message === 'forbidden') this._message = null;
+        if (this._loadError === 'listDenied') this._loadError = null;
+      }
+      if (this._text !== text) {
+        this._text = text;
+        this._localize();
+      } else if (this._isAdmin !== wasAdmin) {
+        this._update();
+      }
+      this._loadIfReady();
+    }
+
+    _localize() {
+      this.$.settings.closest('.body').lang = this._text === FR ? 'fr' : 'en';
+      for (const el of this.shadowRoot.querySelectorAll('[data-text]')) el.textContent = this._text[el.dataset.text];
+      this.$.graph.setAttribute('aria-label', this._text.graph);
+      this._update();
+    }
+
+    _loadIfReady() {
+      if (this._config && this._hass?.callWS && !this._loaded && !this._loading && !this._loadError) this._load();
+    }
+
+    async _load() {
+      if (!this._hass?.callWS || this._loading) return;
+      const generation = this._generation;
+      this._loading = true;
+      this._loadError = null;
+      this._update();
+      try {
+        const records = await this._hass.callWS({ type: 'light_ramps/list' });
+        if (generation !== this._generation) return;
+        if (!Array.isArray(records) || !records.every(validRecord)) throw new Error('Invalid list response');
+        this._records = new Map(records.map((record) => [record.entry_id, record]));
+        this._loaded = true;
+        this._chooseEntry();
+      } catch (error) {
+        if (generation === this._generation) this._loadError = forbidden(error) ? 'listDenied' : 'loadError';
+      } finally {
+        if (generation === this._generation) {
+          this._loading = false;
+          this._update();
+        }
+      }
+    }
+
+    _chooseEntry() {
+      const pinned = this._config?.entry_id;
+      const id = pinned ?? (this._records.has(this._entryId) ? this._entryId : this._records.keys().next().value);
+      this.$.entry.replaceChildren();
+      for (const [value, record] of this._records) {
+        this.$.entry.add(new Option(record.title || value, value));
+      }
+      this.$.entryRow.hidden = pinned !== undefined || this._records.size < 2;
+      this._select(id);
+    }
+
+    _select(id) {
+      this._entryId = id;
+      this._record = this._records.get(id);
+      this._message = null;
+      if (this._record && !this._drafts.has(id)) this._drafts.set(id, copy(this._record.settings));
+      this._draft = this._record ? this._drafts.get(id) : null;
+      this.$.entry.value = id ?? '';
+      this.$.settings.hidden = !this._record;
+      if (this._record) this._syncControls();
+      this._update();
+    }
+
+    _syncControls() {
+      const s = this._draft;
+      const caps = this._record.capabilities;
+      this.$.mode.replaceChildren();
+      for (const mode of availableModes(caps)) {
+        const key = mode === 'brightness' ? 'brightnessMode' : mode;
+        const option = new Option(this._text[key], mode);
+        option.dataset.text = key;
+        this.$.mode.add(option);
+      }
+      const bounds = temperatureBounds(caps);
+      if (bounds) {
+        const { min, max } = bounds;
+        const colors = [0, .25, .5, .75, 1].map((t) => kelvinColor(min + (max - min) * t));
+        for (const id of ['start_kelvin', 'end_kelvin']) {
+          const el = this.$[id];
+          el.min = min;
+          el.max = max;
+          el.style.setProperty('--track', `linear-gradient(90deg,${colors.join(',')})`);
+        }
+      }
+      for (const id of RANGES) if (s[id] !== null && s[id] !== undefined) this.$[id].value = s[id];
+      for (const id of ['start', 'end']) this.$[`${id}Time`].value = inRange(s[id], 0, DAY - 1) ? hhmm(s[id]) : '';
+      this.$.enabled.checked = s.enabled;
+      this.$.curve.value = s.curve;
+      this.$.mode.value = s.mode;
+      for (const id of ['start_rgb', 'end_rgb']) this.$[id].value = validRgb(s[id]) ? toHex(s[id]) : '#000000';
+    }
+
+    _edit(id, value, source) {
+      if (!this._draft || this._saving || !this._isAdmin || this._denied) return;
+      const s = this._draft;
+      const caps = this._record.capabilities;
+      if (id === 'mode' && !availableModes(caps).includes(value)) return;
+      s[id] = value;
+      this._message = null;
+      if (id === 'start' || id === 'end') {
+        if (!source) this.$[`${id}Time`].value = hhmm(value);
+        else if (value !== null) this.$[id].value = value;
+      }
+      if (id === 'mode' && value === 'temperature') {
+        const { min, max } = temperatureBounds(caps);
+        for (const [key, fallback] of [['start_kelvin', min], ['end_kelvin', max]]) {
+          s[key] = Number.isInteger(s[key]) ? Math.min(max, Math.max(min, s[key])) : fallback;
+          this.$[key].value = s[key];
+        }
+      }
+      if (id === 'mode' && value === 'rgb') {
+        for (const [key, fallback] of [['start_rgb', [255, 170, 90]], ['end_rgb', [255, 255, 255]]]) {
+          if (!validRgb(s[key])) s[key] = fallback;
+          this.$[key].value = toHex(s[key]);
+        }
+      }
+      this._update();
+    }
+
+    _changedFields() {
+      return FIELDS.filter((key) => !sameValue(this._draft[key], this._record.settings[key]));
+    }
+
+    _update() {
+      const t = this._text;
+      const s = this._draft;
+      this.$.title.textContent = this._record?.title || t.title;
+      this.$.retry.hidden = !this._loadError || (this._loadError === 'listDenied' && !this._isAdmin);
+      this.$.entry.disabled = Boolean(this._saving);
+      let message = this._loading ? 'loading' : this._loadError;
+      let error = Boolean(this._loadError);
+      if (s) {
+        const caps = this._record.capabilities;
+        const invalid = validation(s, caps, this._record.settings);
+        const locked = !this._isAdmin || this._denied || this._saving;
+        this.$.modeRow.hidden = this.$.mode.options.length === 1 && s.mode === 'brightness';
+        this.$.temperature.hidden = s.mode !== 'temperature' || !temperatureBounds(caps);
+        this.$.rgb.hidden = s.mode !== 'rgb' || caps.rgb !== true;
+        for (const el of this.$.settings.querySelectorAll('input,select')) el.disabled = Boolean(locked);
+        const dirty = this._changedFields().length > 0;
+        this.$.save.disabled = Boolean(locked || invalid || !dirty);
+        this._draw(s, invalid);
+        message = this._saving ? 'saving' : this._denied ? 'forbidden' : !this._isAdmin ? 'readOnly'
+          : invalid || this._message || (dirty ? 'changed' : null);
+        error = Boolean(invalid || this._denied || this._message === 'saveError');
+      } else if (!message && this._loaded) {
+        message = this._config.entry_id !== undefined ? 'missing' : 'empty';
+        error = message === 'missing';
+      }
+      const status = message ? t[message] : '';
+      if (this.$.status.textContent !== status) this.$.status.textContent = status;
+      this.$.status.classList.toggle('error', error);
+    }
+
+    _draw(s, invalid) {
+      const t = this._text;
+      const values = {
+        duration: s.duration ? `${s.duration} min` : t.directDuration, steps: String(s.steps),
+        brightness: `${s.brightness} %`, start_kelvin: `${s.start_kelvin ?? '—'} K`, end_kelvin: `${s.end_kelvin ?? '—'} K`,
+      };
+      for (const id of RANGES) {
+        const value = id === 'start' || id === 'end' ? hhmm(this.$[id].valueAsNumber) : values[id];
+        this.$[id].setAttribute('aria-valuetext', value);
+        if (this.$[`${id}Value`]) this.$[`${id}Value`].textContent = value;
+      }
+      const period = (id, start, end) => {
+        this.$[id].style.left = `${100 * start / (DAY - 1)}%`;
+        this.$[id].style.width = `${100 * (end - start) / (DAY - 1)}%`;
+      };
+      const hasTimes = inRange(s.start, 0, DAY - 1) && inRange(s.end, 0, DAY - 1);
+      const overnight = hasTimes && s.end < s.start;
+      this.$.timeline.classList.toggle('coincident', hasTimes && s.start === s.end);
+      period('periodA', hasTimes ? s.start : 0, hasTimes ? (overnight ? DAY - 1 : s.end) : 0);
+      period('periodB', 0, overnight ? s.end : 0);
+      const direct = s.duration === 0 || s.steps === 1;
+      this.$.phase.textContent = invalid ? t.badProfile : [
+        direct ? t.direct : t.phase(hhmm(s.start + s.duration), hhmm(s.end - s.duration)),
+        ...(overnight ? [t.midnight] : []),
+      ].join(' · ');
+      const path = invalid ? '' : `M0 55 ${profile(s).map(([m, p]) =>
+        `H${(4 + 292 * m / spanOf(s)).toFixed(2)} V${(55 - 51 * p / 100).toFixed(2)}`).join(' ')} H300`;
+      this.$.profile.setAttribute('d', path);
+    }
+
+    async _save() {
+      if (!this._hass?.callWS || !this._draft || !this._isAdmin || this._denied || this._saving
+          || validation(this._draft, this._record.capabilities, this._record.settings)) return;
+      // The server merges with current settings; never resend untouched values from a stale card.
+      const changed = this._changedFields();
+      if (!changed.length) return;
+      const generation = this._generation;
+      const id = this._entryId;
+      const settings = copy(this._draft, changed);
+      this._saving = true;
+      this._message = null;
+      this._update();
+      try {
+        const record = await this._hass.callWS({ type: 'light_ramps/save', entry_id: id, settings });
+        if (generation !== this._generation) return;
+        if (!validRecord(record) || record.entry_id !== id) throw new Error('Invalid save response');
+        this._records.set(id, record);
+        this._drafts.set(id, copy(record.settings));
+        if (this._entryId === id) {
+          this._select(id);
+          this._message = 'saved';
+        }
+        const option = [...this.$.entry.options].find((item) => item.value === id);
+        if (option) option.textContent = record.title || id;
+      } catch (error) {
+        if (generation === this._generation) {
+          if (forbidden(error)) this._denied = true;
+          else if (this._entryId === id) this._message = 'saveError';
+        }
+      } finally {
+        if (generation === this._generation) {
+          this._saving = false;
+          this._update();
+        }
+      }
+    }
+  }
+
+  if (!customElements.get(TAG)) {
+    customElements.define(TAG, LightRampsCard);
+    window.customCards = window.customCards || [];
+    window.customCards.push({ type: TAG, name: 'Light ramps', description: 'Edit a scheduled lighting ramp.' });
+  }
+})();

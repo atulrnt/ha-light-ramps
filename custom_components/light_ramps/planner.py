@@ -1,0 +1,212 @@
+"""Pure wall-clock scheduling and light service payloads for Light Ramps."""
+
+from collections.abc import Mapping
+from dataclasses import asdict, dataclass, fields
+from datetime import datetime, time, timedelta, timezone, tzinfo
+from fractions import Fraction
+from typing import Literal
+
+_MINUTES_PER_DAY = 24 * 60
+_UTC = timezone.utc
+
+RGB = tuple[int, int, int]
+Curve = Literal["linear", "smooth", "gentle", "quick"]
+Mode = Literal["brightness", "temperature", "rgb"]
+Payload = dict[str, int | RGB]
+
+
+def _integer(name: str, value: object, minimum: int, maximum: int | None = None) -> None:
+    if type(value) is not int:
+        raise ValueError(f"{name} must be an integer")
+    if value < minimum or (maximum is not None and value > maximum):
+        bounds = f"{minimum}..{maximum}" if maximum is not None else f">= {minimum}"
+        raise ValueError(f"{name} must be {bounds}")
+
+
+@dataclass(frozen=True)
+class Settings:
+    """One daily window, with minutes measured from local midnight."""
+
+    start_minute: int = 9 * 60
+    end_minute: int = 17 * 60
+    duration_minutes: int = 60
+    steps: int = 6
+    brightness: int = 40
+    curve: Curve = "linear"
+    enabled: bool = False
+    mode: Mode = "brightness"
+    start_kelvin: int | None = None
+    end_kelvin: int | None = None
+    start_rgb: RGB | None = None
+    end_rgb: RGB | None = None
+
+    def __post_init__(self) -> None:
+        _integer("start_minute", self.start_minute, 0, _MINUTES_PER_DAY - 1)
+        _integer("end_minute", self.end_minute, 0, _MINUTES_PER_DAY - 1)
+        _integer("duration_minutes", self.duration_minutes, 0, 120)
+        _integer("steps", self.steps, 1, 60)
+        _integer("brightness", self.brightness, 1, 100)
+        if self.duration_minutes % 10:
+            raise ValueError("duration_minutes must be a multiple of 10")
+        if not isinstance(self.curve, str) or self.curve not in (
+            "linear", "smooth", "gentle", "quick"
+        ):
+            raise ValueError("unknown curve")
+        if type(self.enabled) is not bool:
+            raise ValueError("enabled must be a boolean")
+        if not isinstance(self.mode, str) or self.mode not in ("brightness", "temperature", "rgb"):
+            raise ValueError("unknown mode")
+        if self.start_minute == self.end_minute:
+            raise ValueError("start_minute and end_minute must differ")
+        if self._window_minutes < 2 * self.duration_minutes:
+            raise ValueError("ramps overlap inside the schedule window")
+
+        for name in ("start_kelvin", "end_kelvin"):
+            value = getattr(self, name)
+            if value is not None:
+                _integer(name, value, 1)
+        for name in ("start_rgb", "end_rgb"):
+            rgb = getattr(self, name)
+            if rgb is None:
+                continue
+            if not isinstance(rgb, (list, tuple)) or len(rgb) != 3:
+                raise ValueError(f"{name} must contain three channels")
+            for channel in rgb:
+                _integer(name, channel, 0, 255)
+            # Lists from JSON must not make a frozen Settings mutable.
+            object.__setattr__(self, name, tuple(rgb))
+        if self.mode == "temperature" and (
+            self.start_kelvin is None or self.end_kelvin is None
+        ):
+            raise ValueError("temperature mode requires both Kelvin endpoints")
+        if self.mode == "rgb" and (self.start_rgb is None or self.end_rgb is None):
+            raise ValueError("rgb mode requires both RGB endpoints")
+
+    @property
+    def _window_minutes(self) -> int:
+        return (self.end_minute - self.start_minute) % _MINUTES_PER_DAY
+
+    @classmethod
+    def from_dict(cls, mapping: Mapping[str, object]) -> "Settings":
+        """Read settings, defaulting omitted fields and rejecting unknown keys."""
+        if not isinstance(mapping, Mapping):
+            raise ValueError("settings must be a mapping")
+        names = {field.name for field in fields(cls)}
+        for name in mapping:
+            if name not in names:
+                raise ValueError(f"unknown setting: {name!r}")
+        return cls(**dict(mapping))
+
+    def to_dict(self) -> dict[str, object]:
+        """Return a JSON-friendly copy of the settings."""
+        result = asdict(self)
+        for name in ("start_rgb", "end_rgb"):
+            if result[name] is not None:
+                result[name] = list(result[name])
+        return result
+
+
+def _eased(curve: Curve, progress: float) -> float:
+    if curve == "smooth":
+        return progress * progress * (3 - 2 * progress)
+    if curve == "gentle":
+        return progress * progress
+    if curve == "quick":
+        return 1 - (1 - progress) ** 2
+    return progress
+
+
+def _interpolate(start: int, end: int, progress: Fraction | int) -> int:
+    return round(start + (end - start) * progress)
+
+
+def _payload(settings: Settings, level: float, color: Fraction | int) -> Payload:
+    payload: Payload = {"brightness": max(1, round(255 * settings.brightness / 100 * level))}
+    if settings.mode == "temperature":
+        assert settings.start_kelvin is not None and settings.end_kelvin is not None
+        payload["color_temp_kelvin"] = _interpolate(
+            settings.start_kelvin, settings.end_kelvin, color
+        )
+    elif settings.mode == "rgb":
+        assert settings.start_rgb is not None and settings.end_rgb is not None
+        r0, g0, b0 = settings.start_rgb
+        r1, g1, b1 = settings.end_rgb
+        payload["rgb_color"] = (
+            _interpolate(r0, r1, color),
+            _interpolate(g0, g1, color),
+            _interpolate(b0, b1, color),
+        )
+    return payload
+
+
+def cycle(settings: Settings) -> list[tuple[float, Payload | None]]:
+    """Plan one cycle in local seconds from start, independent of enabled state."""
+    duration = 60 * settings.duration_minutes
+    end = 60 * settings._window_minutes
+    steps = settings.steps
+    if duration == 0 or steps == 1:
+        return [(0, _payload(settings, 1, 1)), (end, None)]
+
+    levels = [
+        _payload(settings, _eased(settings.curve, (i + 1) / steps), Fraction(i, steps - 1))
+        for i in range(steps)
+    ]
+    events: list[tuple[float, Payload | None]] = [
+        (duration * i / (steps - 1), payload) for i, payload in enumerate(levels)
+    ]
+    for i, payload in enumerate(reversed(levels)):
+        # Reserve one interval for the last lit level before the explicit off.
+        offset = end - duration + duration * i / steps
+        if offset != events[-1][0]:
+            events.append((offset, payload.copy()))
+    events.append((end, None))
+    return events
+
+
+def _wall_to_utc(wall: datetime, tz: tzinfo) -> datetime:
+    """Choose the first occurrence of a repeat; clamp gaps to their end."""
+    first, second = sorted(
+        wall.replace(tzinfo=tz, fold=fold).astimezone(_UTC) for fold in (0, 1)
+    )
+    for candidate in (first, second):
+        if candidate.astimezone(tz).replace(tzinfo=None) == wall:
+            return candidate
+
+    # A nonexistent wall time's two fold projections straddle the jump.
+    # Clamping all such times to the same instant prevents an event later in
+    # the plan from overtaking earlier events inside the gap.
+    while second - first > timedelta.resolution:
+        middle = first + (second - first) // 2
+        if middle.astimezone(tz).replace(tzinfo=None) < wall:
+            first = middle
+        else:
+            second = middle
+    return second
+
+
+def next_event(settings: Settings, now: datetime) -> tuple[datetime, Payload | None] | None:
+    """Find the strictly future event in now's local timezone, without replay.
+
+    Use UTC for ordering and comparisons, since comparisons between datetimes
+    that share a tzinfo can ignore the fold. If multiple events collapse into
+    the same instant at a clock jump, the latest planned state wins.
+    """
+    if not settings.enabled:
+        return None
+    tz = now.tzinfo
+    if tz is None or now.utcoffset() is None:
+        raise ValueError("now must be timezone-aware")
+    now_utc = now.astimezone(_UTC)
+    day = now.date() - timedelta(days=1)
+    events = cycle(settings)
+    selected: tuple[datetime, Payload | None] | None = None
+    while True:
+        start = datetime.combine(day, time()) + timedelta(minutes=settings.start_minute)
+        for offset, payload in events:
+            instant = _wall_to_utc(start + timedelta(seconds=offset), tz)
+            if instant <= now_utc:
+                continue
+            if selected is not None and instant > selected[0]:
+                return selected[0].astimezone(tz), selected[1]
+            selected = instant, payload
+        day += timedelta(days=1)
