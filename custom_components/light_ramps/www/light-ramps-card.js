@@ -529,6 +529,6 @@
   if (!customElements.get(TAG)) {
     customElements.define(TAG, LightRampsCard);
     window.customCards = window.customCards || [];
-    window.customCards.push({ type: TAG, name: 'Light ramps', description: 'Edit a scheduled lighting ramp.' });
+    window.customCards.push({ type: TAG, name: 'Light Ramps', description: 'Edit a scheduled lighting ramp.' });
   }
 })();

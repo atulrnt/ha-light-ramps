@@ -12,6 +12,7 @@ from typing import Any
 
 import voluptuous as vol
 from homeassistant.components import websocket_api
+from homeassistant.components.frontend import add_extra_js_url
 from homeassistant.components.http import StaticPathConfig
 from homeassistant.components.light import (
     ATTR_COLOR_TEMP_KELVIN,
@@ -35,6 +36,7 @@ from homeassistant.core import Event, HomeAssistant, callback
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.event import async_track_point_in_utc_time
 from homeassistant.helpers.typing import ConfigType
+from homeassistant.setup import async_when_setup
 from homeassistant.util import dt as dt_util
 
 from .planner import Settings, next_event
@@ -334,12 +336,18 @@ class _Schedule:
 type LightRampsEntry = ConfigEntry[_Schedule]
 
 
+async def _async_register_card(hass: HomeAssistant, _component: str) -> None:
+    """Load the card through the frontend without editing Lovelace storage."""
+    add_extra_js_url(hass, CARD_URL)
+
+
 async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
-    """Register the admin API and the packaged module, not a Lovelace resource."""
+    """Register the admin API and load the bundled dashboard card."""
     asset = Path(__file__).parent / "www" / "light-ramps-card.js"
     await hass.http.async_register_static_paths(
         [StaticPathConfig(CARD_URL, str(asset), cache_headers=False)]
     )
+    async_when_setup(hass, "frontend", _async_register_card)
     websocket_api.async_register_command(hass, _ws_list)
     websocket_api.async_register_command(hass, _ws_save)
     return True

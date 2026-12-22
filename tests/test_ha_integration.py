@@ -16,6 +16,7 @@ from aiohttp import ClientSession
 from homeassistant import loader
 from homeassistant.auth.const import GROUP_ID_ADMIN, GROUP_ID_USER
 from homeassistant.bootstrap import async_from_config_dict
+from homeassistant.components import frontend
 from homeassistant.core import HassJob, HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 
@@ -40,6 +41,7 @@ async def hass(tmp_path):
             await async_from_config_dict(
                 {
                     "homeassistant": {"time_zone": "Europe/Paris"},
+                    "frontend": {},
                     "http": {"server_host": "127.0.0.1", "server_port": port},
                     "websocket_api": {},
                 },
@@ -97,7 +99,7 @@ async def _command(ws, command_id, command, **kwargs):
 
 
 @pytest.mark.asyncio
-async def test_real_config_flow_websocket_and_static_asset(hass):
+async def test_real_config_flow_websocket_and_static_asset(hass, monkeypatch):
     _light(hass, "light.first", 2200, 6700)
     _light(hass, "light.second", 2400, 5800)
     _light(hass, "light.white", modes=["brightness"])
@@ -119,7 +121,13 @@ async def test_real_config_flow_websocket_and_static_asset(hass):
     await hass.async_block_till_done()
 
     port = hass.http.server_port
+    assert "frontend" in hass.config.components
+    # Render the regular frontend shell, without completing the onboarding flow.
+    monkeypatch.setattr(frontend.onboarding, "async_is_onboarded", lambda _: True)
     async with ClientSession(base_url=f"http://127.0.0.1:{port}") as client:
+        async with client.get("/") as page:
+            assert page.status == 200
+            assert (await page.text()).count(f'import("{light_ramps.CARD_URL}")') == 1
         response = await client.get(light_ramps.CARD_URL)
         asset = Path(light_ramps.__file__).parent / "www" / "light-ramps-card.js"
         assert response.status == 200

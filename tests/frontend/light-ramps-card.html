@@ -10,6 +10,8 @@
 </style>
 <!-- Open this file in a browser. All Home Assistant calls are recorded mocks. -->
 <script src="../../custom_components/light_ramps/www/light-ramps-card.js"></script>
+<!-- Model an old manual resource loading the same script under a distinct URL. -->
+<script src="../../custom_components/light_ramps/www/light-ramps-card.js?legacy-resource"></script>
 <div id="fixture"></div>
 <pre id="results" role="status">Running…</pre>
 <script>
@@ -32,6 +34,10 @@
     assert(JSON.stringify(actual) === JSON.stringify(expected), `Expected ${JSON.stringify(expected)}, got ${JSON.stringify(actual)}`);
   }
   const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
+  test('automatic and legacy resources only register one picker entry', () => {
+    equal(window.customCards.filter(({ type }) => type === 'light-ramps-card')
+      .map(({ name }) => name), ['Light Ramps']);
+  });
   const options = (select) => [...select.options].map((item) => item.value);
   const edits = (el, value, type = 'input') => {
     el.value = value;

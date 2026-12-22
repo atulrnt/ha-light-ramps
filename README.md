@@ -16,14 +16,12 @@ This is an early development project, not yet in the HACS default catalog. Use a
 
 1. In HACS, add `https://github.com/atulrnt/ha-light-ramps` as a custom repository, category **Integration**, and download a version that contains the integration. Restart Home Assistant.
 2. In **Settings → Devices & services → Add integration**, choose **Light Ramps**. Pick a dimmable light or a light group and name the schedule. New schedules are disabled until you enable them.
-3. Add a JavaScript module dashboard resource at `/light_ramps/light-ramps-card.js` if it is not already registered. In the dashboard card editor, add:
-
-   ```yaml
-   type: custom:light-ramps-card
-   ```
+3. Refresh your browser, then edit your dashboard and select **Add card → Light Ramps**. The integration loads the card automatically. No manual resource or YAML is needed.
 
 4. Set the schedule in the card, enable it, and save. Use an administrator account to manage schedules. Disable any other schedule targeting the same lamps before enabling this one.
 
 Only future scheduled steps run after a restart or edit; the integration does not replay missed commands or claim that a light physically reached the requested level. Avoid overlapping groups and individual lights controlled by different schedules. Device and transport behavior may vary.
+
+Upgrading from beta.1? If you manually added `/light_ramps/light-ramps-card.js` as a dashboard resource, you can remove that resource after upgrading and refreshing. Keep the card itself; existing dashboard cards continue to work.
 
 See [development and release checks](docs/development.md). Licensed under the [GNU General Public License, version 3](LICENSE).
