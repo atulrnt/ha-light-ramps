@@ -26,6 +26,7 @@ uv run --no-project --python 3.14 --with 'homeassistant==2026.12.3' \
 node --check custom_components/light_ramps/www/light-ramps-card.js
 ```
 
-Open `tests/frontend/light-ramps-card.html` directly in Chromium with the tab
-in the foreground. The fixture injects a synthetic `hass` object and does not
+Open `tests/frontend/light-ramps-card.html` and
+`tests/frontend/light-ramps-editor.html` directly in Chromium with the tab in
+the foreground. The fixtures inject a synthetic `hass` object and do not
 contact any Home Assistant instance.

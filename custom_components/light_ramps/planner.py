@@ -7,6 +7,7 @@ from fractions import Fraction
 from typing import Literal
 
 _MINUTES_PER_DAY = 24 * 60
+_MAX_STEPS = 60
 _UTC = timezone.utc
 
 RGB = tuple[int, int, int]
@@ -21,6 +22,14 @@ def _integer(name: str, value: object, minimum: int, maximum: int | None = None)
     if value < minimum or (maximum is not None and value > maximum):
         bounds = f"{minimum}..{maximum}" if maximum is not None else f">= {minimum}"
         raise ValueError(f"{name} must be {bounds}")
+
+
+def max_steps_for_duration(duration_minutes: int) -> int:
+    """Validate the duration and cap steps at two per minute (one with no ramp)."""
+    _integer("duration_minutes", duration_minutes, 0, 120)
+    if duration_minutes > 15 and duration_minutes % 5:
+        raise ValueError("duration_minutes must be 0..15 or a multiple of 5 through 120")
+    return min(_MAX_STEPS, 2 * duration_minutes) if duration_minutes else 1
 
 
 @dataclass(frozen=True)
@@ -43,11 +52,8 @@ class Settings:
     def __post_init__(self) -> None:
         _integer("start_minute", self.start_minute, 0, _MINUTES_PER_DAY - 1)
         _integer("end_minute", self.end_minute, 0, _MINUTES_PER_DAY - 1)
-        _integer("duration_minutes", self.duration_minutes, 0, 120)
-        _integer("steps", self.steps, 1, 60)
+        _integer("steps", self.steps, 1, max_steps_for_duration(self.duration_minutes))
         _integer("brightness", self.brightness, 1, 100)
-        if self.duration_minutes % 10:
-            raise ValueError("duration_minutes must be a multiple of 10")
         if not isinstance(self.curve, str) or self.curve not in (
             "linear", "smooth", "gentle", "quick"
         ):
@@ -97,6 +103,19 @@ class Settings:
                 raise ValueError(f"unknown setting: {name!r}")
         return cls(**dict(mapping))
 
+    @classmethod
+    def from_storage(cls, mapping: Mapping[str, object]) -> "Settings":
+        """Read a saved profile, clamping counts previously allowed up to 60."""
+        if not isinstance(mapping, Mapping):
+            raise ValueError("settings must be a mapping")
+        data = dict(mapping)
+        maximum = max_steps_for_duration(data.get("duration_minutes", cls.duration_minutes))
+        steps = data.get("steps", cls.steps)
+        _integer("steps", steps, 1, _MAX_STEPS)
+        if steps > maximum:
+            data["steps"] = maximum
+        return cls.from_dict(data)
+
     def to_dict(self) -> dict[str, object]:
         """Return a JSON-friendly copy of the settings."""
         result = asdict(self)
@@ -140,7 +159,11 @@ def _payload(settings: Settings, level: float, color: Fraction | int) -> Payload
 
 
 def cycle(settings: Settings) -> list[tuple[float, Payload | None]]:
-    """Plan one cycle in local seconds from start, independent of enabled state."""
+    """Plan one cycle in local seconds from start, independent of enabled state.
+
+    Steps are at least 30 nominal seconds apart, including the final off.
+    Mapping the plan onto a DST gap can shorten actual elapsed intervals.
+    """
     duration = 60 * settings.duration_minutes
     end = 60 * settings._window_minutes
     steps = settings.steps
@@ -157,6 +180,7 @@ def cycle(settings: Settings) -> list[tuple[float, Payload | None]]:
     for i, payload in enumerate(reversed(levels)):
         # Reserve one interval for the last lit level before the explicit off.
         offset = end - duration + duration * i / steps
+        # With no plateau, the ramp-up target is also the first down step.
         if offset != events[-1][0]:
             events.append((offset, payload.copy()))
     events.append((end, None))

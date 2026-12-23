@@ -79,7 +79,7 @@
     equal(options(get('mode')), ['brightness', 'temperature', 'rgb']);
     equal(curves(get).map((button) => button.dataset.curve), ['linear', 'smooth', 'gentle', 'quick']);
     equal(card.getGridOptions(), { columns: 'full', min_columns: 6, rows: 'auto' });
-    for (const [id, min, max, step] of [['start', 0, 1439, 1], ['end', 0, 1439, 1], ['duration', 0, 120, 10],
+    for (const [id, min, max, step] of [['start', 0, 1439, 1], ['end', 0, 1439, 1], ['duration', 0, 36, 1],
       ['steps', 1, 60, 1], ['brightness', 1, 100, 1], ['start_kelvin', 2202, 6535, 1]]) {
       equal([get(id).min, get(id).max, get(id).step], [min, max, step].map(String));
     }
@@ -118,8 +118,8 @@
     const path = () => get('profile').getAttribute('d');
     assert(parseFloat(get('periodA').style.width) > 0 && parseFloat(get('periodB').style.width) > 0, 'Midnight rail not split');
     assert(get('phase').textContent.includes('midnight'), 'Overnight label');
-    equal(path(), 'M0 55 H4.00 V29.50 H77.00 V4.00 H223.00 V4.00 H259.50 V29.50 H296.00 V55.00 H300');
-    for (const [curve, start] of [['smooth', '29.50'], ['gentle', '42.25'], ['quick', '16.75']]) {
+    equal(path(), 'M0 55 H4.00 V29.40 H77.00 V4.00 H223.00 V4.00 H259.50 V29.40 H296.00 V55.00 H300');
+    for (const [curve, start] of [['smooth', '29.40'], ['gentle', '42.20'], ['quick', '16.80']]) {
       clickCurve(get, curve);
       assert(path().startsWith(`M0 55 H4.00 V${start}`) && path().endsWith(`H259.50 V${start} H296.00 V55.00 H300`), curve);
     }
@@ -128,7 +128,7 @@
     edits(get('steps'), 2);
     edits(get('duration'), 0);
     equal(path(), 'M0 55 H4.00 V4.00 H296.00 V55.00 H300');
-    edits(get('duration'), 20);
+    edits(get('duration'), 16); // 20 minutes
     edits(get('endTime'), '22:10');
     equal(get('end').value, '1330');
     assert(get('save').disabled && status().includes('fit inside') && !path(), 'Overlap allowed');
@@ -394,7 +394,8 @@
     equal(calls.length, 1);
     equal([get('startTime').value, get('endTime').value], ['22:15', '02:05']);
     equal(['duration', 'steps', 'brightness', 'mode', 'start_kelvin', 'end_kelvin', 'start_rgb', 'end_rgb']
-      .map((key) => get(key).value), ['30', '4', '76', 'temperature', '2350', '5001', '#123541', '#647d96']);
+      .map((key) => get(key).value), ['18', '4', '76', 'temperature', '2350', '5001', '#123541', '#647d96']);
+    equal(get('durationValue').textContent, '30 min');
     assert(get('enabled').checked && selectedCurve(get) === 'smooth' && !get('save').disabled, 'Defaults did not mark draft changed');
     edits(get('entry'), 'b', 'change');
     assert(get('save').disabled && status().includes('supported lighting mode'), 'Unsupported mode escaped validation');
@@ -441,10 +442,11 @@
     });
     for (const config of [
       { entry_id: false }, { schedule: ' ' }, { defaults: null }, { defaults: [] }, { defaults: { nonexistent: 1 } },
-      ...Object.entries({ start: '09:60', end: '24:00', duration: 5, steps: 0, brightness: 101, curve: 'S',
+      ...Object.entries({ start: '09:60', end: '24:00', duration: 16, steps: 0, brightness: 101, curve: 'S',
         mode: 'bogus', start_kelvin: 0, end_kelvin: '5000', start_rgb: [1, 2], end_rgb: [1, 2, 256], enabled: 'false' })
         .map(([key, val]) => ({ defaults: { [key]: val } })),
       { defaults: { start: '9:00' } }, { defaults: { end: 1440 } }, { hide: null }, { hide: 'title' }, { hide: ['unknown'] },
+      { title: false }, { collapsed: 'true' }, { require_selection: 1 },
     ]) {
       let threw = false;
       try { card.setConfig(config); } catch { threw = true; }
@@ -545,7 +547,7 @@
       ] });
       card = mounted.card;
       const { get, calls } = mounted;
-      const pos = () => ['cx', 'cy'].map((key) => get('cursor').getAttribute(key));
+      const pos = () => cursorAt(get);
       assert(!hidden(get('cursor')) && typeof draw === 'function', 'Clock did not start');
       equal(pos(), ['36.44', '38.00']);
       now += 20 * 60_000;
@@ -582,7 +584,8 @@
     const steps = rows.map(([time, offset]) => [Date.parse(`${day}T${time}Z`), offset]);
     return { start: steps[0][0], end: steps.at(-1)[0], steps };
   };
-  const cursorAt = (get) => ['cx', 'cy'].map((key) => get('cursor').getAttribute(key));
+  const cursorAt = (get) => [parseFloat(get('cursor').style.left) * 3, parseFloat(get('cursor').style.top) * 0.6]
+    .map((coordinate) => coordinate.toFixed(2));
   const noLive = (get) => hidden(get('cursor')) && hidden(get('liveLabel')) && hidden(get('savedProfile'));
 
   test('authoritative start, exclusive end, expiry, and null never fall back to the wall clock', async () => {
@@ -590,7 +593,7 @@
     let now = Date.parse('2025-01-08T08:30:00Z'); // HA sees 09:30, but API says the cycle is not active yet.
     Date.now = () => now;
     try {
-      const timed = entry('timed', 'Timed', plain, { enabled: true, start: 540, end: 600, duration: 0, brightness: 80 });
+      const timed = entry('timed', 'Timed', plain, { enabled: true, start: 540, end: 600, duration: 0, steps: 1, brightness: 80 });
       timed.active_window = windowFrom('2025-01-08', [['09:00:00', 0], ['10:00:00', 3600]]);
       const direct = entry('direct', 'One step', plain, { enabled: true, start: 540, end: 600, duration: 30, steps: 1 });
       const { card, get, calls } = await mount({}, { hass: { config: { time_zone: 'Europe/Paris' } }, list: () => [
@@ -647,6 +650,17 @@
       check('2025-03-09T06:45:00Z', '33.20', '38.00'); // Stay on the first plateau before the gap.
       check('2025-03-09T06:59:59.999Z', '62.40', '38.00'); // Skip later nominal steps only at the jump.
       check('2025-03-09T07:00:00Z', '179.20', '4.00');
+      for (const width of [190, 320, 560]) {
+        fixture.style.width = `${width}px`;
+        const chart = get('graph').getBoundingClientRect();
+        const dot = get('cursor').getBoundingClientRect();
+        const near = (a, b) => Math.abs(a - b) < 0.1;
+        assert(chart.width > width - 80 && chart.width < width, 'Chart did not span card');
+        assert(near(dot.width, 9) && near(dot.height, 9) && getComputedStyle(get('cursor')).borderRadius === '50%',
+          `Rendered dot is distorted at ${width}px`);
+        assert(near((dot.left + dot.width / 2 - chart.left) / chart.width * 300, 179.20)
+          && near((dot.top + dot.height / 2 - chart.top) / chart.height * 60, 4), 'Dot no longer tracks the chart when resized');
+      }
       check('2025-03-09T07:20:00Z', '218.13', '21.00');
       edits(get('entry'), 'fall', 'change');
       check('2025-11-02T05:30:00Z', '101.33', '4.00');
@@ -667,9 +681,9 @@
     ] };
     const { card, get } = await mount({}, { list: () => [timed] });
     card._drawCursor(boundary - 1);
-    equal(cursorAt(get), ['24.86', '48.63']);
+    equal(cursorAt(get), ['24.86', '48.60']);
     card._drawCursor(boundary);
-    equal(cursorAt(get), ['24.86', '42.25']);
+    equal(cursorAt(get), ['24.86', '42.20']);
   });
 
   test('an open card refreshes an expired window without discarding its draft', async () => {
@@ -680,7 +694,7 @@
     let now = first.start;
     Date.now = () => now;
     try {
-      const saved = entry('timed', 'Timed', plain, { enabled: true, start: 540, end: 600, duration: 0 });
+      const saved = entry('timed', 'Timed', plain, { enabled: true, start: 540, end: 600, duration: 0, steps: 1 });
       const { card, get, calls } = await mount({}, { list: () => [{ ...saved, active_window: active }] });
       edits(get('brightness'), '75');
       active = next;
@@ -691,6 +705,127 @@
       equal(get('brightness').value, '75');
       equal(calls.map(({ type }) => type), ['light_ramps/list', 'light_ramps/list']);
     } finally { Date.now = realNow; }
+  });
+
+  test('picker stub requires an explicit schedule and returns the registered editor', async () => {
+    customElements.define('light-ramps-card-editor', class extends HTMLElement {});
+    const type = customElements.get('light-ramps-card');
+    equal((await type.getConfigElement()).localName, 'light-ramps-card-editor');
+    const stub = type.getStubConfig();
+    equal(stub, { require_selection: true });
+    const { card, get, calls, status } = await mount(stub);
+    assert(hidden(get('settings')) && hidden(get('graph')) && status().includes('Choose a schedule'), 'Stub selected a schedule');
+    equal(calls, []);
+    card.setConfig({ ...stub, schedule: 'Entry B' });
+    await tick();
+    equal(get('entry').value, 'b');
+    assert(!hidden(get('graph')), 'Explicit target was ignored');
+    card.setConfig(stub);
+    assert(hidden(get('settings')) && status().includes('Choose a schedule'), 'Previously selected entry leaked into stub');
+    card.setConfig({});
+    assert(!hidden(get('settings')), 'Legacy unspecified config did not select a schedule');
+    equal(calls, [{ type: 'light_ramps/list' }]);
+  });
+
+  test('preview comes first, and collapse is accessible, local and independent of title/hide', async () => {
+    const { card, get, hass, calls } = await mount({ title: '<em>My lights</em>', collapsed: true });
+    const collapse = get('collapse');
+    equal(get('title').textContent, '<em>My lights</em>');
+    equal(get('title').childElementCount, 0);
+    assert(!card.shadowRoot.textContent.includes('Lighting schedule'), 'Kicker was not removed');
+    assert(get('heading').nextElementSibling === get('preview'), 'Preview does not follow title');
+    equal(collapse.getAttribute('aria-controls'), 'details');
+    equal(collapse.getAttribute('aria-expanded'), 'false');
+    equal(collapse.getAttribute('aria-label'), 'Show settings');
+    assert(!hidden(get('graph')) && hidden(get('entry')) && hidden(get('brightness')), 'Initial collapse not respected');
+    collapse.focus();
+    collapse.click();
+    assert(card.shadowRoot.activeElement === collapse && !hidden(get('entry')), 'Collapse stole focus or did not expand');
+    equal(collapse.getAttribute('aria-expanded'), 'true');
+    equal(get('enabled').getAttribute('role'), 'switch');
+    edits(get('brightness'), 83);
+    collapse.click();
+    collapse.click();
+    card.hass = { ...hass, locale: { language: 'fr' } };
+    card.setConfig({ title: '', collapsed: true, hide: ['preview'] });
+    assert(hidden(get('title')) && hidden(get('graph')) && !hidden(get('brightness')), 'Same initial option reset the local toggle or bypassed hide');
+    equal(collapse.getAttribute('aria-label'), 'Masquer les réglages');
+    equal(get('brightness').value, '83');
+    card.setConfig({ title: 'Test', collapsed: true, hide: ['title'] });
+    assert(hidden(get('title')) && !hidden(get('graph')), 'hide must override even a custom title');
+    collapse.click();
+    card.hass = { ...hass, states: { mock: 1 } };
+    assert(hidden(get('brightness')) && !hidden(get('graph')), 'HA update reset collapsed state');
+    equal(calls, [{ type: 'light_ramps/list' }]);
+  });
+
+  test('duration index maps every selectable minute value and saves dependent steps atomically', async () => {
+    let server = entry('a', 'Entry A', plain, { steps: 60 });
+    const { get, calls } = await mount({ entry_id: 'a' }, {
+      list: () => [server],
+      save: ({ settings }) => (server = { ...server, settings: { ...server.settings, ...settings } }),
+    });
+    const durations = [...Array.from({ length: 16 }, (_, i) => i), ...Array.from({ length: 21 }, (_, i) => 20 + i * 5)];
+    for (const [index, duration] of [...durations.entries()].reverse()) {
+      edits(get('duration'), index);
+      equal(get('duration').getAttribute('aria-valuetext'), duration ? `${duration} min` : '0 min · direct');
+      equal(Number(get('steps').max), duration ? Math.min(60, 2 * duration) : 1);
+      equal(get('steps').value, get('steps').max);
+      equal(get('steps').disabled, duration === 0);
+    }
+    equal(calls, [{ type: 'light_ramps/list' }]);
+    get('save').click();
+    await tick();
+    equal(calls[1].settings, { duration: 0, steps: 1 });
+    equal(get('duration').value, '0');
+    edits(get('duration'), 16);
+    equal(get('steps').value, '1');
+    get('save').click();
+    await tick();
+    equal(calls[2].settings, { duration: 20 });
+    equal(get('duration').value, '16');
+  });
+
+  test('legacy YAML steps are capped in the draft and no settings are written automatically', async () => {
+    const config = { defaults: { duration: 10, steps: 60 } };
+    const { card, get, calls, status } = await mount(config, {
+      list: () => [records[0], entry('b', 'Short', plain, { duration: 1, steps: 2 })],
+    });
+    equal(get('stepsValue').textContent, '20');
+    assert(!get('save').disabled && get('profile').getAttribute('d') && !status().includes('exceeds the limit'), 'Legacy defaults broke the preview');
+    equal(config.defaults.steps, 60);
+    edits(get('entry'), 'b', 'change');
+    equal(get('stepsValue').textContent, '20');
+    card.setConfig({ defaults: { steps: 3 } });
+    equal(get('stepsValue').textContent, '2');
+    card.setConfig({ defaults: { duration: 0, steps: 3 } });
+    assert(get('steps').disabled && !get('save').disabled && get('stepsValue').textContent === '1', 'Direct preset was not capped');
+    equal(calls.length, 1);
+  });
+
+  test('preview paints commanded RGB stops, reverse sunset, Kelvin approximation and theme intensity', async () => {
+    const { get } = await mount({ entry_id: 'a' }, { list: () => [entry('a', 'Color plan', full, {
+      duration: 60, steps: 3, brightness: 50, curve: 'gentle',
+      mode: 'rgb', start_rgb: [255, 0, 0], end_rgb: [0, 1, 255],
+    })] });
+    const stops = () => [...get('profilePaint').children];
+    const colors = () => stops().map((stop) => stop.getAttribute('stop-color'));
+    equal(colors(), ['#ff0000', '#ff0000', '#800080', '#800080', '#0001ff', '#0001ff', '#0001ff',
+      '#0001ff', '#800080', '#800080', '#ff0000', '#ff0000', '#ff0000']);
+    equal(stops()[4].getAttribute('stop-opacity'), stops()[7].getAttribute('stop-opacity'));
+    assert(get('profile').getAttribute('d').includes('V52.20'), 'First level not quantized to 14/255');
+    assert(+stops()[0].getAttribute('stop-opacity') < +stops()[4].getAttribute('stop-opacity'), 'Line did not brighten');
+    edits(get('steps'), 1);
+    equal(colors().slice(0, 2), ['#0001ff', '#0001ff']);
+    edits(get('steps'), 3);
+    edits(get('mode'), 'temperature', 'change');
+    const kelvins = [colors()[0], colors()[2], colors()[4]];
+    assert(kelvins.every((color) => /^#[0-9a-f]{6}$/.test(color)) && new Set(kelvins).size === 3, 'Kelvin was not approximated');
+    equal(colors().slice(8, 11), [kelvins[1], kelvins[1], kelvins[0]]);
+    edits(get('mode'), 'brightness', 'change');
+    assert(colors().every((color) => color === 'var(--lr-accent)'), 'Brightness-only preview ignored theme hue');
+    get('graph').closest('ha-card').style.setProperty('--primary-color', '#3412ac');
+    equal(getComputedStyle(stops()[0]).stopColor, 'rgb(52, 18, 172)');
   });
 
   (async () => {

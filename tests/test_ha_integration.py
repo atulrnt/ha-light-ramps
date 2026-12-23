@@ -133,6 +133,9 @@ async def test_real_config_flow_websocket_and_static_asset(hass, monkeypatch):
         response = await client.get(light_ramps.CARD_URL)
         asset = Path(light_ramps.__file__).parent / "www" / "light-ramps-card.js"
         assert response.status == 200
+        async with client.get(light_ramps.EDITOR_URL) as editor:
+            assert editor.status == 200
+            assert await editor.read() == asset.with_name("light-ramps-editor.js").read_bytes()
         assert "javascript" in response.content_type
         assert await response.read() == asset.read_bytes()
 
@@ -211,6 +214,100 @@ async def test_real_config_flow_websocket_and_static_asset(hass, monkeypatch):
         assert disabled["success"] and not disabled["result"]["settings"]["enabled"]
         assert disabled["result"]["active_window"] is None
         await non_admin.close()
+        await admin.close()
+
+
+@pytest.mark.asyncio
+async def test_duration_only_save_clamps_steps_and_runs_short_ramp(hass, monkeypatch):
+    start = datetime(2026, 2, 1, 9, tzinfo=ZoneInfo("Europe/Paris"))
+    clock = SimpleNamespace(now=start - timedelta(seconds=1))
+    monkeypatch.setattr(
+        light_ramps, "dt_util", SimpleNamespace(DEFAULT_TIME_ZONE=start.tzinfo, now=lambda: clock.now)
+    )
+    timers = []
+
+    def track(hass, action, point):
+        timers.append((action, point))
+        return lambda: timers.remove((action, point))
+
+    monkeypatch.setattr(light_ramps, "async_track_point_in_utc_time", track)
+    calls = []
+
+    @callback
+    def record(call):
+        calls.append((clock.now, call.service, call.data.get("brightness")))
+
+    hass.services.async_register("light", "turn_on", record)
+    hass.services.async_register("light", "turn_off", record)
+    _light(hass, "light.lamp")
+    entry = (await _flow(hass, "light.lamp", "Short ramp"))["result"]
+    async with ClientSession(base_url=f"http://127.0.0.1:{hass.http.server_port}") as client:
+        admin = await _auth(hass, client, GROUP_ID_ADMIN)
+
+        async def save(command_id, **changes):
+            return await _command(admin, command_id, "save", entry_id=entry.entry_id, settings=changes)
+
+        assert (await save(1, duration=25, steps=50))["success"]
+        stored = entry.data["settings"]
+        for index, changes in enumerate(({"duration": 16}, {"duration": 1, "steps": 3}), 2):
+            assert (await save(index, **changes))["error"]["code"] == "invalid_settings"
+            assert entry.data["settings"] == stored
+            assert entry.runtime_data.settings.to_dict() == stored
+        shrunk = await save(4, duration=1)
+        assert shrunk["result"]["settings"]["steps"] == 2
+        assert entry.data["settings"]["steps"] == entry.runtime_data.settings.steps == 2
+        saved = await save(5, end=542, enabled=True)
+        assert saved["success"]
+        window = saved["result"]["active_window"]
+        assert [offset for _, offset in window["steps"]] == [0, 60, 90, 120]
+        assert not calls
+        for instant_ms, _ in window["steps"]:
+            ((action, point),) = timers
+            timers.clear()
+            assert point.timestamp() * 1000 == instant_ms
+            clock.now = point
+            action(point)
+            await hass.async_block_till_done()
+        assert calls == [
+            (start + timedelta(seconds=offset), service, brightness)
+            for offset, service, brightness in (
+                (0, "turn_on", 51), (60, "turn_on", 102),
+                (90, "turn_on", 51), (120, "turn_off", None),
+            )
+        ]
+        assert (await save(6, duration=0))["result"]["settings"]["steps"] == 1
+        assert (await save(7, duration=1))["result"]["settings"]["steps"] == 1
+        await admin.close()
+
+
+@pytest.mark.asyncio
+async def test_legacy_steps_normalize_at_setup_list_conflict_and_save(hass, monkeypatch):
+    monkeypatch.setattr(light_ramps, "async_track_point_in_utc_time", lambda *_: lambda: None)
+    _light(hass, "light.lamp")
+    legacy = (await _flow(hass, "light.lamp", "Legacy"))["result"]
+    alternate = (await _flow(hass, "light.lamp", "Alternate"))["result"]
+    old_settings = {**legacy.data["settings"], "duration_minutes": 10, "steps": 60, "enabled": True}
+    assert await hass.config_entries.async_unload(legacy.entry_id)
+    hass.config_entries.async_update_entry(legacy, data={**legacy.data, "settings": old_settings})
+    assert await hass.config_entries.async_setup(legacy.entry_id)
+    assert legacy.runtime_data.settings.steps == 20
+    async with ClientSession(base_url=f"http://127.0.0.1:{hass.http.server_port}") as client:
+        admin = await _auth(hass, client, GROUP_ID_ADMIN)
+        listed = await _command(admin, 1, "list")
+        records = {record["entry_id"]: record for record in listed["result"]}
+        assert records[legacy.entry_id]["settings"]["steps"] == 20
+        assert legacy.data["settings"] == old_settings  # No rewrite until a successful save.
+        conflict = await _command(admin, 2, "save", entry_id=alternate.entry_id, settings={"enabled": True})
+        assert conflict["error"]["code"] == "schedule_conflict"
+        args = {"entry_id": legacy.entry_id}
+        invalid = await _command(admin, 3, "save", **args, settings={"steps": 60})
+        assert invalid["error"]["code"] == "invalid_settings"
+        assert legacy.data["settings"] == old_settings
+        saved = await _command(admin, 4, "save", **args, settings={"brightness": 55})
+        assert saved["result"]["settings"]["steps"] == 20
+        assert legacy.data["settings"] == {**old_settings, "steps": 20, "brightness": 55}
+        assert await hass.config_entries.async_reload(legacy.entry_id)
+        assert legacy.runtime_data.settings.to_dict() == legacy.data["settings"]
         await admin.close()
 
 
@@ -347,10 +444,10 @@ async def test_runtime_off_wins_when_dst_compresses_two_schedule_boundaries(hass
     early = (await _flow(hass, "light.lamp", "Early"))["result"]
     later = (await _flow(hass, "light.lamp", "Later"))["result"]
     early.runtime_data.replace(light_ramps.Settings(
-        enabled=True, start_minute=60, end_minute=140, duration_minutes=0
+        enabled=True, start_minute=60, end_minute=140, duration_minutes=0, steps=1
     ))
     later.runtime_data.replace(light_ramps.Settings(
-        enabled=True, start_minute=160, end_minute=240, duration_minutes=0
+        enabled=True, start_minute=160, end_minute=240, duration_minutes=0, steps=1
     ))
     calls = []
 
@@ -422,7 +519,7 @@ async def test_runtime_skips_stale_events_and_isolates_service_failure(
     assert calls == [] and scheduled == []
     entry.runtime_data.replace(
         light_ramps.Settings.from_dict(
-            {**settings, "enabled": True, "duration_minutes": 0}
+            {**settings, "enabled": True, "duration_minutes": 0, "steps": 1}
         )
     )
     assert calls == [] and len(scheduled) == 1

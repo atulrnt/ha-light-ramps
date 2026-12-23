@@ -55,7 +55,8 @@ class SettingsTests(unittest.TestCase):
             [], {"unknown": 1}, {"start_minute": -1}, {"end_minute": 1440},
             {"start_minute": "540"}, {"end_minute": True}, {"end_minute": 540},
             {"duration_minutes": -10}, {"duration_minutes": 130},
-            {"duration_minutes": 15}, {"duration_minutes": 30.0},
+            {"duration_minutes": 16}, {"duration_minutes": 30.0},
+            {"duration_minutes": 0, "steps": 2}, {"duration_minutes": 1, "steps": 3},
             {"steps": 0}, {"steps": 61}, {"steps": False},
             {"brightness": 0}, {"brightness": 101}, {"brightness": 50.0},
             {"curve": "LINEAR"}, {"mode": None}, {"enabled": 1},
@@ -70,16 +71,52 @@ class SettingsTests(unittest.TestCase):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 Settings.from_dict(invalid)
 
-    def test_upper_bounds_and_touching_ramps(self):
-        settings = Settings(start_minute=1320, end_minute=120, duration_minutes=120,
-                            steps=60, brightness=100)
-        offsets = [offset for offset, _ in cycle(settings)]
-        self.assertEqual(offsets.count(7200), 1)
-        self.assertEqual(offsets[-1], 14400)
-        self.assertTrue(all(a < b for a, b in zip(offsets, offsets[1:])))
+    def test_duration_grid_and_step_capacity(self):
+        allowed = {*range(16), *range(20, 121, 5)}
+        for duration in range(121):
+            with self.subTest(duration=duration):
+                if duration not in allowed:
+                    with self.assertRaisesRegex(ValueError, "duration_minutes"):
+                        Settings(duration_minutes=duration, steps=1)
+                    continue
+                maximum = 1 if duration == 0 else min(60, 2 * duration)
+                self.assertEqual(planner.max_steps_for_duration(duration), maximum)
+                Settings(duration_minutes=duration, steps=maximum)
+                with self.assertRaisesRegex(ValueError, rf"steps must be 1\.\.{maximum}$"):
+                    Settings(duration_minutes=duration, steps=maximum + 1)
+
+    def test_only_storage_clamps_legacy_counts(self):
+        for duration, expected in ((0, 1), (10, 20), (20, 40), (30, 60)):
+            with self.subTest(duration=duration):
+                saved = {"duration_minutes": duration, "steps": 60}
+                self.assertEqual(Settings.from_storage(saved).steps, expected)
+                self.assertEqual(saved["steps"], 60)
+        for steps in (0, 61, True, "60"):
+            with self.assertRaisesRegex(ValueError, "steps"):
+                Settings.from_storage({"duration_minutes": 10, "steps": steps})
 
 
 class CycleTests(unittest.TestCase):
+    def test_maximum_density_with_touching_ramps_and_short_plateau(self):
+        for duration in (*range(1, 16), *range(20, 121, 5)):
+            for plateau in (0, 1):
+                with self.subTest(duration=duration, plateau=plateau):
+                    settings = Settings(
+                        start_minute=1439,
+                        end_minute=2 * duration + plateau - 1,
+                        duration_minutes=duration,
+                        steps=planner.max_steps_for_duration(duration),
+                        brightness=100,
+                    )
+                    events = cycle(settings)
+                    offsets = [offset for offset, _ in events]
+                    self.assertEqual(len(events), 2 * settings.steps + bool(plateau))
+                    self.assertEqual(events[settings.steps - 1], (duration * 60, {"brightness": 255}))
+                    self.assertEqual(events[-1], ((2 * duration + plateau) * 60, None))
+                    self.assertTrue(all(b - a >= 30 for a, b in zip(offsets, offsets[1:])))
+                    if duration <= 30:
+                        self.assertEqual(offsets[-1] - offsets[-2], 30)
+
     def test_mirrored_visible_steps_and_off(self):
         events = cycle(Settings(duration_minutes=10, steps=3, brightness=60))
         self.assertEqual(events, [
@@ -122,7 +159,7 @@ class CycleTests(unittest.TestCase):
 
     def test_no_fade_uses_target_color_and_brightness(self):
         base = Settings(mode="temperature", start_kelvin=2700, end_kelvin=5000)
-        for settings in (replace(base, duration_minutes=0), replace(base, steps=1)):
+        for settings in (replace(base, duration_minutes=0, steps=1), replace(base, steps=1)):
             with self.subTest(settings=settings):
                 self.assertEqual(cycle(settings), [
                     (0, {"brightness": 102, "color_temp_kelvin": 5000}),
@@ -134,7 +171,7 @@ class WindowTests(unittest.TestCase):
     def test_conflicts_repeat_across_midnight_and_include_touching(self):
         def profile(start, end):
             return Settings(start_minute=start, end_minute=end, duration_minutes=0,
-                            enabled=True)
+                            steps=1, enabled=True)
 
         night = profile(1380, 0)
         for other, expected in (
@@ -153,7 +190,7 @@ class WindowTests(unittest.TestCase):
         zone = ZoneInfo("America/New_York")
         now = datetime(2026, 3, 8, 1, 50, tzinfo=zone)
         settings = Settings(start_minute=130, end_minute=240, enabled=True,
-                            duration_minutes=0)
+                            duration_minutes=0, steps=1)
         self.assertEqual(planner.cycle_window(settings, now), (
             datetime(2026, 3, 8, 7, tzinfo=UTC), datetime(2026, 3, 8, 8, tzinfo=UTC)
         ))
@@ -165,7 +202,7 @@ class WindowTests(unittest.TestCase):
         zone = ZoneInfo("America/New_York")
         now = datetime(2026, 11, 1, 1, 0, tzinfo=zone, fold=1)
         settings = Settings(start_minute=75, end_minute=150, enabled=True,
-                            duration_minutes=0)
+                            duration_minutes=0, steps=1)
         self.assertEqual(planner.cycle_window(settings, now), (
             datetime(2026, 11, 1, 5, 15, tzinfo=UTC), datetime(2026, 11, 1, 7, 30, tzinfo=UTC)
         ))
@@ -230,14 +267,25 @@ class NextEventTests(unittest.TestCase):
     def test_non_hour_gap_uses_actual_transition_time(self):
         zone = ZoneInfo("Australia/Lord_Howe")
         settings = Settings(start_minute=130, end_minute=240, enabled=True,
-                            duration_minutes=0)
+                            duration_minutes=0, steps=1)
         at, _ = next_event(settings, datetime(2026, 10, 4, 1, 50, tzinfo=zone))
         self.assertEqual(at.isoformat(), "2026-10-04T02:30:00+11:00")
+
+    def test_spring_gap_can_compress_nominal_spacing(self):
+        zone = ZoneInfo("America/New_York")
+        settings = Settings(start_minute=119, end_minute=182, enabled=True,
+                            duration_minutes=2, steps=4)
+        before_jump = datetime(2026, 3, 8, 1, 59, 40, tzinfo=zone)
+        at, payload = next_event(settings, before_jump)
+        self.assertEqual(at.isoformat(), "2026-03-08T03:00:00-04:00")
+        self.assertEqual(at.astimezone(UTC) - before_jump.astimezone(UTC), timedelta(seconds=20))
+        self.assertEqual(payload, {"brightness": 102})
+        self.assertEqual(planner.cycle_timeline(settings, before_jump)[2], (at.astimezone(UTC), 3660))
 
     def test_entire_window_in_gap_resolves_to_off(self):
         zone = ZoneInfo("America/New_York")
         settings = Settings(start_minute=130, end_minute=160, enabled=True,
-                            duration_minutes=0)
+                            duration_minutes=0, steps=1)
         at, payload = next_event(settings, datetime(2026, 3, 8, 1, 50, tzinfo=zone))
         self.assertEqual(at.isoformat(), "2026-03-08T03:00:00-04:00")
         self.assertIsNone(payload)
@@ -245,7 +293,7 @@ class NextEventTests(unittest.TestCase):
     def test_fall_repeat_runs_once_at_first_fold(self):
         zone = ZoneInfo("America/New_York")
         settings = Settings(start_minute=75, end_minute=150, enabled=True,
-                            duration_minutes=0)
+                            duration_minutes=0, steps=1)
         first_at, _ = next_event(settings, datetime(2026, 11, 1, 1, 0, tzinfo=zone))
         self.assertEqual(first_at.isoformat(), "2026-11-01T01:15:00-04:00")
         now = datetime(2026, 11, 1, 1, 0, tzinfo=zone, fold=1)

@@ -43,6 +43,7 @@ from .planner import (
     Settings,
     cycle_timeline,
     is_off_deadline,
+    max_steps_for_duration,
     next_event,
     windows_conflict,
 )
@@ -50,6 +51,7 @@ from .planner import (
 DOMAIN = "light_ramps"
 CONF_SETTINGS = "settings"
 CARD_URL = "/light_ramps/light-ramps-card.js"
+EDITOR_URL = "/light_ramps/light-ramps-editor.js"
 # Allow normal event loop jitter, not catch-up after a stall or wall-clock jump.
 _MAX_LATENESS_SECONDS = 2
 _SERVICE_TIMEOUT_SECONDS = 5
@@ -360,9 +362,12 @@ async def _async_register_card(hass: HomeAssistant, _component: str) -> None:
 
 async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     """Register the admin API and load the bundled dashboard card."""
-    asset = Path(__file__).parent / "www" / "light-ramps-card.js"
+    assets = Path(__file__).parent / "www"
     await hass.http.async_register_static_paths(
-        [StaticPathConfig(CARD_URL, str(asset), cache_headers=False)]
+        [
+            StaticPathConfig(CARD_URL, str(assets / "light-ramps-card.js"), cache_headers=False),
+            StaticPathConfig(EDITOR_URL, str(assets / "light-ramps-editor.js"), cache_headers=False),
+        ]
     )
     async_when_setup(hass, "frontend", _async_register_card)
     websocket_api.async_register_command(hass, _ws_list)
@@ -372,7 +377,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
 
 async def async_setup_entry(hass: HomeAssistant, entry: LightRampsEntry) -> bool:
     """Load settings and arm the next future step without commanding a light."""
-    settings = Settings.from_dict(entry.data[CONF_SETTINGS])
+    settings = Settings.from_storage(entry.data[CONF_SETTINGS])
     schedule = _Schedule(hass, entry.data[ATTR_ENTITY_ID])
     entry.runtime_data = schedule
     entry.async_on_unload(schedule.stop)
@@ -393,7 +398,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: LightRampsEntry) -> boo
 def _record(
     hass: HomeAssistant, entry: LightRampsEntry, now: datetime
 ) -> dict[str, Any]:
-    profile = Settings.from_dict(entry.data[CONF_SETTINGS])
+    profile = Settings.from_storage(entry.data[CONF_SETTINGS])
     timeline = cycle_timeline(profile, now) if entry.disabled_by is None else None
     active_window = None
     if timeline is not None:
@@ -439,7 +444,7 @@ def _conflicting_schedule(
         if other is entry:
             continue
         try:
-            profile = Settings.from_dict(other.data.get(CONF_SETTINGS))
+            profile = Settings.from_storage(other.data.get(CONF_SETTINGS))
         except ValueError:
             # Malformed profiles cannot arm a timer.
             continue
@@ -489,8 +494,14 @@ def _ws_save(
         if set(changes).intersection(_WIRE_TIME_FIELDS.values()):
             raise ValueError("Use start, end and duration for schedule times")
         updates = {_WIRE_TIME_FIELDS.get(key, key): value for key, value in changes.items()}
-        settings = Settings.from_dict({**entry.data[CONF_SETTINGS], **updates})
-        previous = Settings.from_dict(entry.data[CONF_SETTINGS])
+        previous = Settings.from_storage(entry.data[CONF_SETTINGS])
+        if "duration_minutes" in updates and "steps" not in updates:
+            # A duration edit may reduce capacity, but an explicitly supplied
+            # count is a new setting and must pass validation without clamping.
+            updates["steps"] = min(
+                previous.steps, max_steps_for_duration(updates["duration_minutes"])
+            )
+        settings = Settings.from_dict({**previous.to_dict(), **updates})
     except (TypeError, ValueError) as err:
         connection.send_error(msg_id, "invalid_settings", str(err))
         return

@@ -3,11 +3,14 @@
 
   const TAG = 'light-ramps-card';
   const DAY = 1440;
+  const DURATIONS = [...Array.from({ length: 16 }, (_, i) => i), ...Array.from({ length: 21 }, (_, i) => 20 + i * 5)];
+  const maxSteps = (duration) => duration === 0 ? 1 : Math.min(60, 2 * duration);
+  const SVG_NS = 'http://www.w3.org/2000/svg';
   const CURVES = {
     linear: (t) => t,
     smooth: (t) => t * t * (3 - 2 * t),
     gentle: (t) => t * t,
-    quick: (t) => t * (2 - t),
+    quick: (t) => 1 - (1 - t) ** 2,
   };
   const FIELDS = [
     'start', 'end', 'duration', 'steps', 'brightness', 'curve', 'enabled',
@@ -19,9 +22,10 @@
   const MINUTE_MS = 60_000;
   const MINUTE_SECONDS = 60;
   const EN = {
-    title: 'Light ramps', subtitle: 'Lighting schedule', entry: 'Schedule', enabled: 'Enabled',
+    title: 'Light ramps', entry: 'Schedule', enabled: 'Enabled',
     start: 'Start lighting', end: 'Lights fully off', preview: 'Brightness profile',
-    graph: 'Preview of stepped brightness at the start and end of the schedule',
+    graph: 'Preview of planned brightness and color over the schedule',
+    expand: 'Show settings', collapse: 'Hide settings', choose: 'Choose a schedule in the card editor.',
     duration: 'Ramp duration', steps: 'Steps per ramp', curve: 'Brightness curve',
     linear: 'Linear', smooth: 'S-curve', gentle: 'Gentle start', quick: 'Quick start',
     mode: 'Lighting mode', brightness: 'Target brightness', brightnessMode: 'Brightness only',
@@ -38,6 +42,7 @@
     forbidden: 'Home Assistant denied permission to save. Your changes are still here.',
     equal: 'Choose different start and end times.', overlap: 'Both ramps must fit inside the scheduled window.',
     invalid: 'Check the settings and choose a supported lighting mode.',
+    badSteps: 'The step count exceeds the limit for this duration.', useSteps: (n) => `Use ${n} ${n === 1 ? 'step' : 'steps'}`,
     badTime: 'Enter valid start and end times.', badProfile: 'Adjust the window or ramp settings to see a preview.',
     direct: 'Direct on and off, without intermediate steps.', directDuration: '0 min · direct',
     phase: (peak, fall) => `Target at ${peak} · ramp down from ${fall}`,
@@ -45,9 +50,10 @@
     live: 'Dot: current position on the saved schedule.', useKelvin: (k) => `Use ${k} K`,
   };
   const FR = {
-    title: 'Rampes lumineuses', subtitle: 'Cycle d’éclairage', entry: 'Cycle', enabled: 'Activé',
+    title: 'Rampes lumineuses', entry: 'Cycle', enabled: 'Activé',
     start: 'Allumage', end: 'Extinction complète', preview: 'Profil d’intensité',
-    graph: 'Aperçu de la montée et de la descente par paliers',
+    graph: 'Aperçu de l’intensité et de la couleur prévues pendant le cycle',
+    expand: 'Afficher les réglages', collapse: 'Masquer les réglages', choose: 'Choisissez un cycle dans l’éditeur de la carte.',
     duration: 'Durée de rampe', steps: 'Paliers par rampe', curve: 'Courbe d’intensité',
     linear: 'Linéaire', smooth: 'Courbe en S', gentle: 'Départ doux', quick: 'Départ rapide',
     mode: 'Mode d’éclairage', brightness: 'Intensité cible', brightnessMode: 'Intensité seule',
@@ -64,6 +70,7 @@
     forbidden: 'Home Assistant a refusé l’enregistrement. Vos modifications sont conservées.',
     equal: 'Choisissez deux horaires différents.', overlap: 'Les deux rampes doivent tenir dans la plage horaire.',
     invalid: 'Vérifiez les réglages et choisissez un mode d’éclairage compatible.',
+    badSteps: 'Le nombre de paliers dépasse la limite pour cette durée.', useSteps: (n) => `Utiliser ${n} ${n === 1 ? 'palier' : 'paliers'}`,
     badTime: 'Saisissez des horaires valides.', badProfile: 'Corrigez la plage ou les réglages pour afficher un aperçu.',
     direct: 'Allumage et extinction sans palier intermédiaire.', directDuration: '0 min · direct',
     phase: (peak, fall) => `Cible à ${peak} · descente à ${fall}`,
@@ -96,7 +103,7 @@
     if (!mapping(defaults)) throw new Error('defaults must be a mapping');
     const validators = {
       start: (v) => inRange(v, 0, DAY - 1), end: (v) => inRange(v, 0, DAY - 1),
-      duration: (v) => inRange(v, 0, 120) && v % 10 === 0,
+      duration: (v) => DURATIONS.includes(v),
       steps: (v) => inRange(v, 1, 60), brightness: (v) => inRange(v, 1, 100),
       curve: (v) => typeof v === 'string' && Object.hasOwn(CURVES, v),
       mode: (v) => typeof v === 'string' && Object.hasOwn(COLOR_FIELDS, v),
@@ -121,6 +128,9 @@
 
   function prefill(record, defaults) {
     const draft = copy({ ...record.settings, ...defaults });
+    // Older YAML could request up to 60 steps at any duration. Keep the
+    // persisted card config intact while making its prefilled draft usable.
+    draft.steps = Math.min(draft.steps, maxSteps(draft.duration));
     if (defaults.mode === 'temperature') {
       const bounds = temperatureBounds(record.capabilities);
       if (bounds) {
@@ -151,8 +161,9 @@
   function profileValidation(s) {
     if (!inRange(s.start, 0, DAY - 1) || !inRange(s.end, 0, DAY - 1)) return 'badTime';
     if (!spanOf(s)) return 'equal';
-    if (!inRange(s.duration, 0, 120) || s.duration % 10 || !inRange(s.steps, 1, 60)
+    if (!DURATIONS.includes(s.duration)
         || !inRange(s.brightness, 1, 100) || typeof s.curve !== 'string' || !Object.hasOwn(CURVES, s.curve)) return 'invalid';
+    if (!inRange(s.steps, 1, maxSteps(s.duration))) return 'badSteps';
     return s.duration * 2 > spanOf(s) ? 'overlap' : null;
   }
 
@@ -178,21 +189,55 @@
     return null;
   }
 
+  // Match Python's round-to-even brightness and color channel quantization.
+  const roundEven = (v) => v % 2 === 0.5 ? Math.floor(v) : Math.round(v);
+  const lerpChannel = (start, end, i, n) => roundEven((start * (n - i) + end * i) / n);
+  const commandColor = (s, i, n) => {
+    if (s.mode === 'rgb' && validRgb(s.start_rgb) && validRgb(s.end_rgb)) {
+      return toHex(s.start_rgb.map((c, channel) => lerpChannel(c, s.end_rgb[channel], i, n)));
+    }
+    if (s.mode === 'temperature' && Number.isInteger(s.start_kelvin) && Number.isInteger(s.end_kelvin)) {
+      return kelvinColor(lerpChannel(s.start_kelvin, s.end_kelvin, i, n));
+    }
+    return 'var(--lr-accent)';
+  };
+
   function profile(s) {
     const span = spanOf(s) * MINUTE_SECONDS;
-    if (!s.duration || s.steps === 1) return [[0, s.brightness], [span, 0]];
+    const level = (fraction) => Math.max(1, roundEven(255 * s.brightness / 100 * fraction));
+    const off = [span, 0, commandColor(s, 0, 1)];
+    if (!s.duration || s.steps === 1) return [[0, level(1), commandColor(s, 1, 1)], off];
     const d = s.duration * MINUTE_SECONDS;
     const n = s.steps;
-    const level = (i) => s.brightness * CURVES[s.curve](i / n);
-    const rise = Array.from({ length: n }, (_, i) => [d * i / (n - 1), level(i + 1)]);
-    const fall = Array.from({ length: n }, (_, i) => [span - d + d * i / n, level(n - i)]);
-    return [...rise, ...fall, [span, 0]];
+    const commands = Array.from({ length: n }, (_, i) => [level(CURVES[s.curve]((i + 1) / n)), commandColor(s, i, n - 1)]);
+    const rise = commands.map((command, i) => [d * i / (n - 1), ...command]);
+    const fall = commands.reverse().map((command, i) => [span - d + d * i / n, ...command]);
+    return [...rise, ...(span === 2 * d ? fall.slice(1) : fall), off];
   }
 
   const plotX = (offset, span) => 4 + 292 * offset / span;
-  const plotY = (brightness) => 55 - 51 * brightness / 100;
+  const plotY = (brightness) => 55 - 51 * brightness / 255;
   const plot = (s, points) => `M0 55 ${points.map(([offset, level]) =>
     `H${plotX(offset, spanOf(s) * MINUTE_SECONDS).toFixed(2)} V${plotY(level).toFixed(2)}`).join(' ')} H300`;
+
+  function paint(gradient, s, points) {
+    const span = spanOf(s) * MINUTE_SECONDS;
+    const stop = (x, level, color) => {
+      const el = document.createElementNS(SVG_NS, 'stop');
+      el.setAttribute('offset', x / 300);
+      el.setAttribute('stop-color', color);
+      // Leave a visible floor so the first few dim commands are still legible.
+      el.setAttribute('stop-opacity', 0.28 + 0.72 * level / 255);
+      return el;
+    };
+    const stops = points.flatMap(([offset, level, color], i) => {
+      const x = plotX(offset, span);
+      if (!i) return [stop(0, level, color)];
+      const [, previousLevel, previousColor] = points[i - 1];
+      return [stop(x, previousLevel, previousColor), stop(x, level, color)];
+    });
+    gradient.replaceChildren(...stops);
+  }
 
   function scheduledPosition(window, now, span, points) {
     if (!Number.isFinite(window?.start) || !Number.isFinite(window?.end)
@@ -232,7 +277,7 @@
   const range = (id, min, max, step = 1, css = '') => `<input id="${id}" type="range" ${min == null ? '' : `min="${min}" max="${max}"`} step="${step}" class="${css}">`;
   const slider = (id, min, max, step, css) => `<div class="slider" data-field="${id}">
     <div class="row"><label for="${id}" data-text="${id}"></label><output id="${id}Value" for="${id}"></output></div>
-    ${range(id, min, max, step, css)}${css === 'temperature' ? `<button class="secondary" id="${id}Fixed" type="button" hidden></button>` : ''}</div>`;
+    ${range(id, min, max, step, css)}${css === 'temperature' || id === 'steps' ? `<button class="secondary" id="${id}Fixed" type="button" hidden></button>` : ''}</div>`;
   const selectRow = (id) => `<div class="row choice" id="${id}Row">
     <label for="${id}" data-text="${id}"></label><select id="${id}"></select></div>`;
   const timeInput = (id) => `<div data-field="${id}"><label id="${id}Label" for="${id}Time" data-text="${id}"></label>
@@ -254,7 +299,7 @@
       .sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px!important;overflow:hidden;
         clip-path:inset(50%);white-space:nowrap}
       .eyebrow{font-size:.72rem;letter-spacing:.13em;text-transform:uppercase;color:var(--lr-muted);font-weight:750}
-      h2{margin:.12em 0 .45em;font-size:1.65rem;line-height:1.2;overflow-wrap:anywhere}
+      h2{margin:0 0 .45em;font-size:1.65rem;line-height:1.2;overflow-wrap:anywhere}
       small,#status{color:var(--lr-muted)}
       .row,.ticks,.ends{display:flex;justify-content:space-between;align-items:center;gap:8px 12px}
       .row{margin-top:12px;font-weight:650}
@@ -292,12 +337,20 @@
       .timeline.coincident #start{top:-9px}
       .timeline.coincident #end{top:11px}
       .ticks{direction:ltr;font-size:.75rem;color:var(--lr-muted)}
-      .preview{margin:15px 0 2px;padding:10px 12px;background:var(--lr-inset);border-radius:13px;border:1px solid var(--lr-line)}
-      .preview svg{width:100%;height:64px;display:block}
-      .preview path{fill:none;stroke:var(--lr-accent);stroke-width:2.5;stroke-linejoin:round;vector-effect:non-scaling-stroke}
-      .preview #savedProfile{stroke:var(--lr-sun);stroke-dasharray:4 4;stroke-width:1.5}
-      #cursor{fill:var(--lr-sun);stroke:var(--lr-thumb-border);stroke-width:1.5;vector-effect:non-scaling-stroke}
+      .preview{margin:0 0 2px;padding:10px 12px;background:var(--lr-inset);border-radius:13px;border:1px solid var(--lr-line)}
+      .chart{position:relative}
+      .chart svg{width:100%;height:64px;display:block}
+      .preview path{fill:none;stroke-width:2.5;stroke-linejoin:round;vector-effect:non-scaling-stroke}
+      #profile{stroke:url(#profilePaint)}
+      #savedProfile{stroke:url(#savedPaint);stroke-dasharray:4 4;stroke-width:2}
+      #cursor{position:absolute;width:9px;height:9px;border-radius:50%;border:1.5px solid var(--lr-thumb-border);
+        background:var(--lr-sun);transform:translate(-50%,-50%);pointer-events:none}
       #liveLabel{display:block}
+      #collapse{display:block;width:44px;min-height:44px;margin:0;margin-inline-start:auto;padding:0;
+        background:transparent;color:var(--lr-muted)}
+      #collapse:hover{background:var(--lr-inset);color:var(--primary-text-color,#202124)}
+      #collapse svg{display:block;margin:auto;width:20px;height:20px}
+      #collapse[aria-expanded=true] svg{transform:rotate(180deg)}
       .form,.pair{display:grid;grid-template-columns:minmax(0,1fr);gap:10px 20px}
       .form:not([hidden]){border-top:1px solid var(--lr-line);margin-top:16px;padding-top:6px}
       .pair{grid-column:1/-1}
@@ -311,7 +364,14 @@
       #curve path{fill:none;stroke:currentColor;stroke-width:2.5;stroke-linecap:round}
       .intensity{--track:linear-gradient(90deg,var(--lr-line),var(--lr-accent))}
       input[type=color]{width:44px;min-width:44px;height:36px;padding:3px;cursor:pointer}
-      #enabled{margin:0;width:20px;height:20px;accent-color:var(--lr-accent)}
+      #enabled{appearance:none;display:flex;align-items:center;flex:none;margin:0;width:44px;height:26px;
+        border:1px solid var(--lr-muted);border-radius:20px;background:var(--lr-line);padding:3px;cursor:pointer}
+      #enabled::before{content:'';width:18px;height:18px;border-radius:50%;background:var(--lr-thumb-border);
+        border:1px solid var(--lr-muted)}
+      #enabled:checked{background:var(--lr-accent);justify-content:flex-end}
+      #enabled:disabled{opacity:.55;cursor:not-allowed}
+      @media (forced-colors:active){#enabled{background:Canvas;border-color:ButtonText}
+        #enabled::before{background:ButtonText;border-color:ButtonText}#enabled:checked{background:Highlight}}
       button{margin-top:12px;width:100%;border:0;border-radius:12px;padding:10px;min-height:44px;
         background:var(--lr-accent);color:var(--text-primary-color,#fff);font-weight:750;cursor:pointer}
       button:disabled{opacity:.55;cursor:not-allowed}
@@ -319,6 +379,7 @@
       #actions{display:flex;flex-wrap:wrap;gap:0 10px}
       #actions button{flex:1 1 130px;overflow-wrap:anywhere}
       #status{min-height:1.45em;margin:.55em 0 0;overflow-wrap:anywhere}
+      #status:empty{margin:0;min-height:0}
       #status.error{color:var(--error-color,#b22029)}
       @container (min-width: 421px){.form,.pair{grid-template-columns:repeat(2,minmax(0,1fr))}}
       @container (max-width: 420px){.body{padding:14px}}
@@ -330,43 +391,53 @@
       }
     </style>
     <ha-card><div class="body">
-      <header data-field="title"><div class="eyebrow" data-text="subtitle"></div><h2 id="title"></h2></header>
-      ${selectRow('entry')}
-      <div id="settings" hidden>
-        <div class="ends" id="ends">${timeInput('start')}${timeInput('end')}</div>
-        <div data-field="timeline">
-          <div class="timeline" id="timeline">
-            <div class="rail" aria-hidden="true"><div class="period" id="periodA"></div><div class="period" id="periodB"></div></div>
-            ${range('start', 0, DAY - 1)}${range('end', 0, DAY - 1)}
-          </div>
-          <div class="ticks" aria-hidden="true"><span>00:00</span><span>06:00</span><span>12:00</span><span>18:00</span><span>24:00</span></div>
-        </div>
-        <div class="preview" data-field="preview"><div class="eyebrow" data-text="preview"></div>
+      <header id="heading" data-field="title"><h2 id="title"></h2></header>
+      <div class="preview" id="preview" data-field="preview" hidden><div class="eyebrow" data-text="preview"></div>
+        <div class="chart">
           <svg id="graph" viewBox="0 0 300 60" preserveAspectRatio="none" role="img" aria-describedby="phase liveLabel">
-            <path id="profile"></path><path id="savedProfile" hidden></path><circle id="cursor" r="3.5" hidden></circle>
+            <defs><linearGradient id="profilePaint" x1="0" x2="300" gradientUnits="userSpaceOnUse"></linearGradient>
+              <linearGradient id="savedPaint" x1="0" x2="300" gradientUnits="userSpaceOnUse"></linearGradient></defs>
+            <path id="profile"></path><path id="savedProfile" hidden></path>
           </svg>
-          <small id="phase"></small>
-          <small id="liveLabel" data-text="live" hidden></small>
+          <span id="cursor" hidden aria-hidden="true"></span>
         </div>
-        <div class="form" id="form">
-          ${slider('duration', 0, 120, 10)}
-          ${slider('steps', 1, 60, 1)}
-          <div data-field="curve"><span class="curve-label" id="curveLabel" data-text="curve"></span>
-            <div id="curve" role="group" aria-labelledby="curveLabel">${curveButtons}</div></div>
-          ${slider('brightness', 1, 100, 1, 'intensity')}
-          ${selectRow('mode')}
-          <div class="row" data-field="enabled"><label for="enabled" data-text="enabled"></label><input id="enabled" type="checkbox"></div>
-          <div class="pair" id="temperature" hidden>
-            ${slider('start_kelvin', null, null, 1, 'temperature')}${slider('end_kelvin', null, null, 1, 'temperature')}
+        <small id="phase"></small>
+        <small id="liveLabel" data-text="live" hidden></small>
+      </div>
+      <button id="collapse" type="button" aria-controls="details" aria-expanded="true" hidden>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </button>
+      <div id="details" hidden>
+        ${selectRow('entry')}
+        <div id="settings" hidden>
+          <div class="ends" id="ends">${timeInput('start')}${timeInput('end')}</div>
+          <div id="timelineGroup" data-field="timeline">
+            <div class="timeline" id="timeline">
+              <div class="rail" aria-hidden="true"><div class="period" id="periodA"></div><div class="period" id="periodB"></div></div>
+              ${range('start', 0, DAY - 1)}${range('end', 0, DAY - 1)}
+            </div>
+            <div class="ticks" aria-hidden="true"><span>00:00</span><span>06:00</span><span>12:00</span><span>18:00</span><span>24:00</span></div>
           </div>
-          <div class="pair" id="rgb" hidden>
-            <div class="row" data-field="start_rgb"><label for="start_rgb" data-text="start_rgb"></label><input id="start_rgb" type="color"></div>
-            <div class="row" data-field="end_rgb"><label for="end_rgb" data-text="end_rgb"></label><input id="end_rgb" type="color"></div>
+          <div class="form" id="form">
+            ${slider('duration', 0, DURATIONS.length - 1, 1)}
+            ${slider('steps', 1, 60, 1)}
+            <div data-field="curve"><span class="curve-label" id="curveLabel" data-text="curve"></span>
+              <div id="curve" role="group" aria-labelledby="curveLabel">${curveButtons}</div></div>
+            ${slider('brightness', 1, 100, 1, 'intensity')}
+            ${selectRow('mode')}
+            <div class="row" data-field="enabled"><label for="enabled" data-text="enabled"></label><input id="enabled" type="checkbox" role="switch"></div>
+            <div class="pair" id="temperature" hidden>
+              ${slider('start_kelvin', null, null, 1, 'temperature')}${slider('end_kelvin', null, null, 1, 'temperature')}
+            </div>
+            <div class="pair" id="rgb" hidden>
+              <div class="row" data-field="start_rgb"><label for="start_rgb" data-text="start_rgb"></label><input id="start_rgb" type="color"></div>
+              <div class="row" data-field="end_rgb"><label for="end_rgb" data-text="end_rgb"></label><input id="end_rgb" type="color"></div>
+            </div>
           </div>
-        </div>
-        <div id="actions" data-field="save">
-          <button id="save" type="button" data-text="save" disabled></button>
-          <button id="reset" class="secondary" type="button" data-text="reset" disabled></button>
+          <div id="actions" data-field="save">
+            <button id="save" type="button" data-text="save" disabled></button>
+            <button id="reset" class="secondary" type="button" data-text="reset" disabled></button>
+          </div>
         </div>
       </div>
       <button id="retry" type="button" data-text="retry" hidden></button>
@@ -386,7 +457,17 @@
       this._hideTargets = [...this.shadowRoot.querySelectorAll('[data-field]')];
       this._text = EN;
       this._localize();
-      for (const id of RANGES) this.$[id].addEventListener('input', () => this._edit(id, this.$[id].valueAsNumber));
+      for (const id of RANGES) this.$[id].addEventListener('input', () => {
+        const value = this.$[id].valueAsNumber;
+        this._edit(id, id === 'duration' ? DURATIONS[value] : value);
+      });
+      this.$.stepsFixed.addEventListener('click', () => {
+        if (this._draft) this._edit('steps', maxSteps(this._draft.duration));
+      });
+      this.$.collapse.addEventListener('click', () => {
+        this._collapsed = !this._collapsed;
+        this._syncCollapse();
+      });
       for (const id of ['start', 'end']) {
         const time = this.$[`${id}Time`];
         this.$[id].setAttribute('aria-labelledby', `${id}Label`);
@@ -414,9 +495,14 @@
       });
     }
 
-    static getStubConfig() { return {}; }
+    static getStubConfig() { return { require_selection: true }; }
 
-    getCardSize() { return 11; }
+    static async getConfigElement() {
+      if (!customElements.get('light-ramps-card-editor')) await import('/light_ramps/light-ramps-editor.js');
+      return document.createElement('light-ramps-card-editor');
+    }
+
+    getCardSize() { return this._collapsed ? 3 : 11; }
 
     getGridOptions() { return { columns: 'full', min_columns: 6, rows: 'auto' }; }
 
@@ -430,7 +516,7 @@
     }
 
     setConfig(config) {
-      const { entry_id, schedule, defaults, hide = [] } = config ?? {};
+      const { entry_id, schedule, title, collapsed = false, require_selection = false, defaults, hide = [] } = config ?? {};
       for (const [key, value] of Object.entries({ entry_id, schedule })) {
         if (value !== undefined && (typeof value !== 'string' || !value.trim())) {
           throw new Error(`${key} must be a non-empty string`);
@@ -439,14 +525,19 @@
       if (!Array.isArray(hide) || [...hide].some((field) => !HIDE.includes(field))) {
         throw new Error('hide must be a list of supported field names');
       }
+      if (title !== undefined && typeof title !== 'string') throw new Error('title must be a string');
+      if (typeof collapsed !== 'boolean') throw new Error('collapsed must be a boolean');
+      if (typeof require_selection !== 'boolean') throw new Error('require_selection must be a boolean');
       const parsed = parseDefaults(defaults);
-      const changed = !this._config || this._config.entry_id !== entry_id || this._config.schedule !== schedule;
+      const pendingSelection = require_selection && entry_id === undefined && schedule === undefined;
+      const changed = !this._config || this._config.entry_id !== entry_id || this._config.schedule !== schedule
+        || this._config.pendingSelection !== pendingSelection;
       const oldDefaults = this._config?.defaults;
       const defaultsChanged = oldDefaults && !sameSettings(oldDefaults, parsed);
-      this._config = { entry_id, schedule, defaults: parsed };
+      if (this._config?.collapsed !== collapsed) this._collapsed = collapsed;
+      this._config = { entry_id, schedule, title, collapsed, pendingSelection, defaults: parsed };
       this._hidden = new Set(hide);
       for (const node of this._hideTargets) node.hidden = this._hidden.has(node.dataset.field);
-      this.$.status.classList.toggle('sr-only', this._hidden.has('status'));
       if (defaultsChanged && this._loaded) {
         for (const [id, draft] of this._drafts) {
           const record = this._records.get(id);
@@ -522,11 +613,12 @@
     }
 
     _loadIfReady() {
-      if (this._config && this._hass?.callWS && !this._loaded && !this._loading && !this._loadError) this._load();
+      if (this._config && !this._config.pendingSelection && this._hass?.callWS
+          && !this._loaded && !this._loading && !this._loadError) this._load();
     }
 
     async _load() {
-      if (!this._hass?.callWS || this._loading) return;
+      if (this._config?.pendingSelection || !this._hass?.callWS || this._loading) return;
       const generation = this._generation;
       this._loading = true;
       this._loadError = null;
@@ -550,7 +642,7 @@
     }
 
     _chooseEntry() {
-      const { entry_id, schedule } = this._config ?? {};
+      const { entry_id, schedule, pendingSelection } = this._config ?? {};
       this._pinned = entry_id !== undefined || schedule !== undefined;
       this._selectionError = this._duplicateIds ? 'ambiguous' : null;
       let id = entry_id;
@@ -562,7 +654,7 @@
         else if (entry_id !== undefined && entry_id !== matches[0].entry_id) this._selectionError = 'conflict';
         else id = matches[0].entry_id;
       }
-      if (!this._pinned) id = this._records.has(this._entryId) ? this._entryId : this._records.keys().next().value;
+      if (!this._pinned && !pendingSelection) id = this._records.has(this._entryId) ? this._entryId : this._records.keys().next().value;
       this.$.entry.replaceChildren();
       for (const [value, record] of this._records) {
         this.$.entry.add(new Option(record.title || value, value));
@@ -610,7 +702,8 @@
           el.style.removeProperty('--track');
         }
       }
-      for (const id of RANGES) if (s[id] !== null && s[id] !== undefined) this.$[id].value = s[id];
+      this.$.duration.value = DURATIONS.indexOf(s.duration);
+      for (const id of RANGES) if (id !== 'duration' && s[id] != null) this.$[id].value = s[id];
       for (const id of ['start', 'end']) this.$[`${id}Time`].value = inRange(s[id], 0, DAY - 1) ? hhmm(s[id]) : '';
       this.$.enabled.checked = s.enabled;
       this.$.mode.value = s.mode;
@@ -623,6 +716,7 @@
       const caps = this._record.capabilities;
       if (id === 'mode' && !availableModes(caps).includes(value)) return;
       s[id] = value;
+      if (id === 'duration') s.steps = Math.min(s.steps, maxSteps(value));
       if (COLOR_FIELDS.temperature.includes(id)) this.$[id].value = value;
       this._message = null;
       if (id === 'start' || id === 'end') {
@@ -649,11 +743,26 @@
       return FIELDS.filter((key) => !sameValue(this._draft[key], this._record.settings[key]));
     }
 
+    _syncCollapse() {
+      const canCollapse = Boolean(this._record) && [this.$.entryRow, this.$.ends, this.$.timelineGroup, this.$.form, this.$.actions]
+        .some((el) => !el.hidden);
+      const collapsed = canCollapse && this._collapsed;
+      this.$.collapse.hidden = !canCollapse;
+      this.$.collapse.title = this._text[collapsed ? 'expand' : 'collapse'];
+      this.$.collapse.setAttribute('aria-label', this.$.collapse.title);
+      this.$.collapse.setAttribute('aria-expanded', String(!collapsed));
+      this.$.details.hidden = !canCollapse || collapsed;
+      this.$.status.classList.toggle('sr-only', this._hidden.has('status') || collapsed);
+    }
+
     _update() {
       const t = this._text;
       const s = this._draft;
-      this.$.title.textContent = this._record?.title || t.title;
-      this.$.retry.hidden = !this._loadError || (this._loadError === 'listDenied' && !this._isAdmin);
+      const needsSelection = Boolean(this._config?.pendingSelection);
+      this.$.title.textContent = this._config?.title ?? (this._record?.title || t.title);
+      this.$.heading.hidden = this._hidden.has('title') || this.$.title.textContent === '';
+      this.$.preview.hidden = !s || this._hidden.has('preview');
+      this.$.retry.hidden = needsSelection || !this._loadError || (this._loadError === 'listDenied' && !this._isAdmin);
       this.$.entryRow.hidden = this._hidden.has('schedule') || this._pinned || this._records.size < 2 || Boolean(this._selectionError);
       this.$.entry.disabled = Boolean(this._saving);
       this.$.ends.hidden = this._hidden.has('start') && this._hidden.has('end');
@@ -670,6 +779,13 @@
         this.$.rgb.hidden = s.mode !== 'rgb' || caps.rgb !== true || COLOR_FIELDS.rgb.every((id) => this._hidden.has(id));
         this.$.form.hidden = [...this.$.form.children].every((el) => el.hidden);
         for (const el of this.$.settings.querySelectorAll('input,select')) el.disabled = Boolean(locked);
+        const stepLimit = maxSteps(s.duration);
+        this.$.steps.max = stepLimit;
+        this.$.steps.value = s.steps;
+        this.$.steps.disabled = Boolean(locked || stepLimit === 1);
+        this.$.stepsFixed.hidden = !(s.steps > stepLimit);
+        this.$.stepsFixed.disabled = Boolean(locked);
+        this.$.stepsFixed.textContent = t.useSteps(stepLimit);
         for (const button of this._curveButtons) {
           button.setAttribute('aria-pressed', String(button.dataset.curve === s.curve));
           button.disabled = Boolean(locked);
@@ -692,6 +808,9 @@
         message = this._saving ? 'saving' : this._denied ? 'forbidden' : !this._isAdmin ? 'readOnly'
           : invalid || this._message || (dirty ? 'changed' : null);
         error = Boolean(invalid || this._denied || ['saveError', 'scheduleConflict'].includes(this._message));
+      } else if (needsSelection) {
+        message = 'choose';
+        error = false;
       } else if (!message && this._loaded) {
         message = this._selectionError || (this._pinned ? 'missing' : 'empty');
         error = message !== 'empty';
@@ -699,6 +818,7 @@
       const status = message ? t[message] : '';
       if (this.$.status.textContent !== status) this.$.status.textContent = status;
       this.$.status.classList.toggle('error', error);
+      this._syncCollapse();
       this._syncClock();
     }
 
@@ -727,12 +847,16 @@
         direct ? t.direct : t.phase(hhmm(s.start + s.duration), hhmm(s.end - s.duration)),
         ...(overnight ? [t.midnight] : []),
       ].join(' · ');
-      const path = invalid ? '' : plot(s, profile(s));
+      const points = invalid ? null : profile(s);
+      const path = points ? plot(s, points) : '';
       this.$.profile.setAttribute('d', path);
+      if (points) paint(this.$.profilePaint, s, points);
       const saved = this._record.settings;
       this._savedPoints = saved.enabled === true && !profileValidation(saved) ? profile(saved) : null;
       const savedPath = this._savedPoints ? plot(saved, this._savedPoints) : '';
-      this.$.savedProfile.setAttribute('d', savedPath === path ? '' : savedPath);
+      const sameGraph = savedPath === path && points?.every((point, i) => point[2] === this._savedPoints[i][2]);
+      this.$.savedProfile.setAttribute('d', sameGraph ? '' : savedPath);
+      if (savedPath && !sameGraph) paint(this.$.savedPaint, saved, this._savedPoints);
     }
 
     _syncClock() {
@@ -795,8 +919,8 @@
       this.$.savedProfile.toggleAttribute('hidden', !live || !this.$.savedProfile.getAttribute('d'));
       if (!live) return;
       const [offset, level] = position;
-      this.$.cursor.setAttribute('cx', plotX(offset, span).toFixed(2));
-      this.$.cursor.setAttribute('cy', plotY(level).toFixed(2));
+      this.$.cursor.style.left = `${plotX(offset, span) / 3}%`;
+      this.$.cursor.style.top = `${100 * plotY(level) / 60}%`;
     }
 
     async _save() {
@@ -836,6 +960,6 @@
   if (!customElements.get(TAG)) {
     customElements.define(TAG, LightRampsCard);
     window.customCards = window.customCards || [];
-    window.customCards.push({ type: TAG, name: 'Light Ramps', description: 'Edit a scheduled lighting ramp.' });
+    window.customCards.push({ type: TAG, name: 'Light Ramps', preview: true, description: 'Edit a scheduled lighting ramp.' });
   }
 })();

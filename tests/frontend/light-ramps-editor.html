@@ -1,0 +1,310 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Light Ramps editor — isolated browser tests</title>
+<style>
+  body { font: 16px system-ui, sans-serif; margin: 0; }
+  #fixture { margin-inline: auto; width: 340px; max-width: 100%; }
+  #results { white-space: pre-wrap; }
+</style>
+<!-- No Home Assistant connection: all records, users and calls below are synthetic. -->
+<script src="../../custom_components/light_ramps/www/light-ramps-editor.js"></script>
+<script src="../../custom_components/light_ramps/www/light-ramps-editor.js?repeated"></script>
+<script src="../../custom_components/light_ramps/www/light-ramps-card.js"></script>
+<div id="fixture"></div>
+<pre id="results" role="status">Running…</pre>
+<script>
+  const fixture = document.getElementById('fixture');
+  const results = document.getElementById('results');
+  const type = 'custom:light-ramps-card';
+  const Editor = customElements.get('light-ramps-card-editor');
+  const Card = customElements.get('light-ramps-card');
+  const base = {
+    start: 540, end: 1020, duration: 7, steps: 6, brightness: 40, curve: 'linear', enabled: false,
+    mode: 'brightness', start_kelvin: null, end_kelvin: null, start_rgb: null, end_rgb: null,
+  };
+  const records = [
+    { entry_id: 'a', title: 'Entry <b>A</b>', settings: base,
+      capabilities: { temperature: true, min_kelvin: 2202, max_kelvin: 6535, rgb: true } },
+    { entry_id: 'b', title: 'Entry B', settings: { ...base, duration: 0, steps: 1 },
+      capabilities: { temperature: false, min_kelvin: null, max_kelvin: null, rgb: false } },
+  ];
+  const tests = [];
+  const test = (name, fn) => tests.push([name, fn]);
+  const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
+  function assert(value, message) { if (!value) throw new Error(message); }
+  function equal(actual, expected) {
+    assert(JSON.stringify(actual) === JSON.stringify(expected), `Expected ${JSON.stringify(expected)}, got ${JSON.stringify(actual)}`);
+  }
+  function change(el, value) {
+    if (el.type === 'checkbox') el.checked = value;
+    else el.value = String(value);
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+  }
+  const options = (el) => [...el.options].map((option) => option.value);
+  const available = (el) => [...el.options].filter((option) => !option.disabled && option.value).map((option) => option.value);
+  const visible = (el) => el.getClientRects().length > 0;
+
+  async function mount(config = {}, { list = () => structuredClone(records), user } = {}) {
+    const calls = [];
+    const edits = [];
+    const wrapper = document.createElement('div');
+    const shadow = wrapper.attachShadow({ mode: 'open' });
+    const editor = document.createElement('light-ramps-card-editor');
+    shadow.append(editor);
+    wrapper.addEventListener('config-changed', (event) => edits.push(event));
+    fixture.replaceChildren(wrapper);
+    const hass = {
+      user: user ?? { id: 'mock-admin', is_admin: true }, locale: { language: 'en' },
+      async callWS(message) {
+        calls.push(structuredClone(message));
+        if (message.type !== 'light_ramps/list') throw new Error(`Unexpected call ${message.type}`);
+        return list();
+      },
+    };
+    editor.hass = hass;
+    editor.setConfig({ type, ...config });
+    await tick();
+    return {
+      editor, hass, calls, edits,
+      get: (id) => editor.shadowRoot.getElementById(id),
+      latest: () => edits.at(-1)?.detail.config,
+    };
+  }
+
+  test('Card factory, explicit selection and a safe list even with only one choice', async () => {
+    const { editor, get, latest, edits, calls } = await mount(Card.getStubConfig(), { list: () => records.slice(0, 1) });
+    assert(editor instanceof Editor && (await Card.getConfigElement()) instanceof Editor, 'Card factory did not return editor');
+    const select = get('schedule');
+    equal(calls, [{ type: 'light_ramps/list' }]);
+    equal(options(select), ['', 'a']);
+    equal(select.value, '');
+    assert(select.required && select.options[0].disabled, 'Missing explicit choice constraint');
+    equal(select.options[1].textContent, 'Entry <b>A</b>');
+    assert(!select.querySelector('b'), 'Schedule title was parsed as markup');
+    equal(edits.length, 0);
+    change(select, 'a');
+    equal(latest(), { type, entry_id: 'a' });
+    assert(edits[0].bubbles && edits[0].composed, 'Config change did not cross a host shadow root');
+    change(select, 'a');
+    equal(edits.length, 1);
+  });
+
+  test('Legacy name, layout and unrelated YAML stay until an explicit change', async () => {
+    const config = Object.freeze({ schedule: records[0].title, grid_options: Object.freeze({ columns: 8, rows: 4 }),
+      defaults: Object.freeze({ start: 540, brightness: 40 }), extra_yaml: Object.freeze({ keep: true }) });
+    const { get, latest, edits } = await mount(config);
+    assert(get('schedule').options[0].text.includes(records[0].title), 'Missing name-pinned selection');
+    equal(get('start').value, '09:00');
+    equal(edits.length, 0);
+    change(get('brightness'), 20);
+    equal(latest(), { type, ...config, defaults: { start: 540, brightness: 20 } });
+    change(get('schedule'), 'a');
+    equal(latest(), { type, grid_options: config.grid_options, defaults: { start: 540, brightness: 20 },
+      extra_yaml: config.extra_yaml, entry_id: 'a' });
+    equal(config.defaults.brightness, 40);
+  });
+
+  test('Legacy unpinned, missing and ambiguous selectors are never rewritten implicitly', async () => {
+    const { editor, get, latest, edits } = await mount({}, { list: () => [records[0], { ...records[1], title: records[0].title }] });
+    equal(get('schedule').value, '');
+    assert(get('schedule').options[0].text.startsWith('Not pinned'), 'Legacy card looked like a new card');
+    assert(get('schedule').options[1].text !== get('schedule').options[2].text, 'Duplicate names cannot be distinguished');
+    editor.setConfig({ type, schedule: records[0].title });
+    assert(get('schedule-status').textContent.startsWith('More than one'), 'Ambiguous name should not select a record');
+    equal(get('schedule').value, '');
+    editor.setConfig({ type, entry_id: 'missing' });
+    assert(get('schedule-status').textContent.includes('not found'), 'Missing entry should not select a record');
+    equal(edits.length, 0);
+    change(get('schedule'), 'b');
+    equal(latest(), { type, entry_id: 'b' });
+  });
+
+  test('Native title, collapsed and all hide options emit only card YAML changes', async () => {
+    const { get, latest, calls } = await mount({ entry_id: 'a', hide: ['save'] });
+    get('title-blank').click();
+    equal(latest().title, '');
+    change(get('title'), 'Custom <b>title</b>');
+    equal(latest().title, 'Custom <b>title</b>');
+    get('title-reset').click();
+    assert(!Object.hasOwn(latest(), 'title'), 'Reset did not remove the title override');
+    change(get('collapsed'), 'true');
+    equal(latest().collapsed, true);
+    change(get('collapsed'), 'false');
+    equal(latest().collapsed, false);
+    change(get('collapsed'), '');
+    assert(!Object.hasOwn(latest(), 'collapsed'), 'Collapsed default was not unset');
+    const fields = ['title', 'schedule', 'start', 'end', 'timeline', 'preview', 'duration', 'steps', 'curve', 'mode',
+      'start_kelvin', 'end_kelvin', 'start_rgb', 'end_rgb', 'brightness', 'enabled', 'save', 'status'];
+    assert(get('hide-save').checked, 'Saved visibility did not render');
+    for (const field of fields) change(get(`hide-${field}`), true);
+    equal([...latest().hide].sort(), fields.sort());
+    for (const field of fields) change(get(`hide-${field}`), false);
+    equal(latest(), { type, entry_id: 'a' });
+    equal(calls, [{ type: 'light_ramps/list' }]);
+  });
+
+  test('Documented duration and step choices track the selected schedule', async () => {
+    const { get, latest, edits } = await mount({ entry_id: 'a' });
+    equal(available(get('duration')), ('0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 20 25 30 35 40 45 50 55 60 65 70 75 80 85 90 95 100 105 110 115 120').split(' '));
+    equal(available(get('steps')).at(-1), '14');
+    change(get('duration'), 1);
+    assert(!get('step-hint').hidden, 'Incompatible inherited steps are not explained');
+    equal(latest().defaults, { duration: 1 });
+    change(get('duration'), '');
+    change(get('steps'), 14);
+    change(get('duration'), 0);
+    equal(latest().defaults, { steps: 1, duration: 0 });
+    equal(available(get('steps')), ['1']);
+    change(get('duration'), 120);
+    equal(available(get('steps')).at(-1), '60');
+    change(get('duration'), '');
+    equal(available(get('steps')).at(-1), '14');
+    change(get('schedule'), 'b');
+    equal(available(get('steps')), ['1']);
+    const count = edits.length;
+    change(get('brightness'), 101);
+    equal(edits.length, count);
+    change(get('start'), '22:15');
+    change(get('end'), '06:30');
+    change(get('brightness'), 45);
+    change(get('curve'), 'gentle');
+    change(get('enabled'), 'false');
+    equal(latest().defaults, { steps: 1, start: '22:15', end: '06:30', brightness: 45, curve: 'gentle', enabled: false });
+    for (const key of ['steps', 'start', 'end', 'brightness', 'curve', 'enabled']) change(get(key), '');
+    equal(latest(), { type, entry_id: 'b' });
+  });
+
+  test('Color defaults round-trip real Kelvin bounds and RGB arrays; any default can be unset', async () => {
+    const { get, latest, edits } = await mount({ entry_id: 'a', defaults: { start_rgb: [255, 160, 80] } });
+    get('defaults').open = true;
+    equal(available(get('mode')), ['brightness', 'temperature', 'rgb']);
+    change(get('mode'), 'temperature');
+    equal([get('start_kelvin').min, get('end_kelvin').max], ['2202', '6535']);
+    assert(get('temperature-hint').textContent.includes('2202–6535 K'), 'Temperature bounds are not visible');
+    const count = edits.length;
+    change(get('start_kelvin'), 2201);
+    equal(edits.length, count);
+    change(get('start_kelvin'), 2202);
+    change(get('end_kelvin'), 6535);
+    equal(latest().defaults, { start_rgb: [255, 160, 80], mode: 'temperature', start_kelvin: 2202, end_kelvin: 6535 });
+    get('start_kelvin-reset').click();
+    get('end_kelvin-reset').click();
+    change(get('mode'), 'rgb');
+    equal(get('start_rgb').value, '#ffa050');
+    change(get('start_rgb'), '#0102ff');
+    get('end_rgb-set').click();
+    equal(latest().defaults, { start_rgb: [1, 2, 255], mode: 'rgb', end_rgb: [0, 0, 0] });
+    get('start_rgb-reset').click();
+    get('end_rgb-reset').click();
+    change(get('mode'), '');
+    change(get('schedule'), 'b');
+    equal(latest(), { type, entry_id: 'b' });
+    equal(available(get('mode')), ['brightness']);
+    assert(get('start_kelvin').disabled && get('end_kelvin').disabled, 'Kelvin fields lack capability check');
+  });
+
+  test('Auth failure and HA churn are inert; retry keeps pending YAML intact', async () => {
+    let failing = true;
+    const { editor, hass, get, calls, edits, latest } = await mount({ schedule: 'Entry B' }, {
+      list: () => { if (failing) throw { code: 'unauthorized' }; return records; },
+    });
+    assert(get('schedule').disabled && get('schedule-status').textContent.includes('administrators'), 'Auth not surfaced');
+    const input = get('title');
+    input.focus();
+    input.value = 'typing';
+    for (let i = 0; i < 10; i++) editor.hass = { ...hass, states: { i } };
+    assert(get('title') === input && editor.shadowRoot.activeElement === input && input.value === 'typing', 'HA churn disturbed editing');
+    equal(calls.length, 1);
+    equal(edits.length, 0);
+    change(input, 'typing');
+    equal(latest(), { type, schedule: 'Entry B', title: 'typing' });
+    failing = false;
+    get('retry').click();
+    await tick();
+    equal(calls.length, 2);
+    assert(!get('schedule').disabled && get('retry').hidden, 'Retry did not recover');
+    editor.hass = { ...hass, locale: { language: 'fr-CA' } };
+    assert(get('schedule').options[0].text.includes('Épinglé par nom'), 'French locale did not update existing controls');
+    equal(calls.length, 2);
+  });
+
+  test('A non-admin never queries or retains records from a stale admin response', async () => {
+    let resolveList;
+    const { editor, hass, get, calls, edits } = await mount({ require_selection: true }, {
+      user: { id: 'viewer', is_admin: false }, list: () => new Promise((resolve) => { resolveList = resolve; }),
+    });
+    equal(calls.length, 0);
+    editor.hass = { ...hass, user: { id: 'admin', is_admin: true } };
+    equal(calls.length, 1);
+    editor.hass = hass;
+    resolveList(records);
+    await tick();
+    equal(options(get('schedule')), ['']);
+    equal(edits.length, 0);
+    assert(get('schedule').disabled && get('retry').hidden, 'Unexpected recovery controls for a non-admin');
+    editor.hass = { ...hass, user: { id: 'admin', is_admin: true } };
+    resolveList(records);
+    await tick();
+    equal(options(get('schedule')), ['', 'a', 'b']);
+    editor.hass = hass;
+    equal(options(get('schedule')), ['']);
+  });
+
+  test('Malformed list errors recover without promoting a missing or empty selection', async () => {
+    let response = { invalid: true };
+    const { get, edits, calls } = await mount(Card.getStubConfig(), { list: () => response });
+    assert(!get('retry').hidden && get('schedule-status').textContent.includes('Could not'), 'Invalid list not surfaced');
+    response = [];
+    get('retry').click();
+    await tick();
+    assert(get('schedule').disabled && get('schedule-status').textContent.startsWith('No Light Ramps'), 'Missing empty-list feedback');
+    equal(edits.length, 0);
+    equal(calls.length, 2);
+  });
+
+  test('Editor at 300 and 680 px and emitted YAML in the real card preview', async () => {
+    const { get, editor, hass, latest } = await mount(Card.getStubConfig());
+    const card = document.createElement('light-ramps-card');
+    fixture.append(card);
+    card.setConfig({ type, ...Card.getStubConfig() });
+    card.hass = hass;
+    await tick();
+    assert(card.shadowRoot.getElementById('preview').hidden, 'New preview silently picked a record');
+    editor.addEventListener('config-changed', ({ detail }) => card.setConfig(detail.config));
+    change(get('schedule'), 'a');
+    await tick();
+    const preview = card.shadowRoot.getElementById('preview');
+    assert(visible(preview), 'Explicit selection did not render a plan');
+    change(get('hide-preview'), true);
+    assert(!visible(preview) && latest().hide.includes('preview'), 'Plan hide did not apply to the real card');
+    change(get('hide-preview'), false);
+    assert(visible(preview), 'Plan reveal did not apply to the real card');
+    get('defaults').open = get('hide').open = true;
+    for (const width of [300, 680]) {
+      fixture.style.width = `${width}px`;
+      assert(editor.scrollWidth <= editor.clientWidth, `Editor overflows at ${width}px`);
+      assert(visible(get('start_kelvin')) && visible(get('hide-preview')), 'Open editor sections are not visible');
+    }
+  });
+
+  (async () => {
+    let passed = 0;
+    const lines = [];
+    for (const [name, run] of tests) {
+      try {
+        await run();
+        lines.push(`PASS ${name}`);
+        passed++;
+      } catch (error) {
+        lines.push(`FAIL ${name}\n  ${error.stack || error}`);
+      }
+    }
+    results.dataset.passed = passed;
+    results.dataset.total = tests.length;
+    results.dataset.complete = 'true';
+    results.textContent = `${passed}/${tests.length} passed\n${lines.join('\n')}`;
+  })();
+</script>
+</html>
