@@ -1,27 +1,45 @@
 # Light Ramps
 
-Light Ramps is a custom Home Assistant integration for daily lighting schedules with configurable sunrise and sunset ramps. It talks to Home Assistant `light` entities rather than to a vendor API. The schedule runs even when the dashboard is closed.
+**A sunrise and sunset for your Home Assistant lights.** Pick a start time, an end time and a target brightness. Light Ramps fades your lights up, holds them, then fades them back down every day.
 
-## Features
+![The Light Ramps card: a ramp up from 09:00, a 66% plateau and a ramp down to 18:00, with a dot at the current time](docs/images/card.png)
 
-- Multiple named schedules. Start and fully-off times use Home Assistant's local time; schedules can cross midnight.
-- Shared ramp duration from 0 to 15 minutes in one-minute increments, then up to 120 minutes in five-minute increments. The available step count depends on the duration (up to 60), to space commands in a ramp by at least 30 seconds in the daily plan.
-- Linear, S-curve, gentle-start and quick-start brightness profiles. The descent reverses the brightness levels before switching off. There is no fixed 1% endpoint; the smallest representable nonzero level is set by the light's brightness scale. Adjacent steps may look identical on hardware with limited resolution.
-- Optional start and target white temperatures, or RGB colors, where the target advertises support. The sunset ramp reverses the endpoints. Brightness-only mode leaves color unchanged.
-- Bundled Lovelace card that shows the planned color and brightness over the day, with a live progress marker. It fills the space you give it.
-- All schedule settings are edited in the card's visual editor (two-handle time slider, curve buttons, color controls) and saved with the card by Home Assistant's own **Save** button.
+*The card shows the day's plan in its real colors. The dot is where the schedule is now.*
 
-## Install
+It works with any dimmable Home Assistant light or light group, and keeps running when the dashboard is closed.
 
-Light Ramps is not yet in the HACS default catalog. Add it as a custom repository.
+> [!NOTE]
+> This page describes the `main` branch. The `v0.1.0` release has an older card; these changes are not in a release yet.
 
-1. In HACS, add `https://github.com/atulrnt/ha-light-ramps` as a custom repository, category **Integration**, and download a version that contains the integration. Restart Home Assistant.
-2. In **Settings → Devices & services → Add integration**, choose **Light Ramps**. Pick a dimmable light or a light group and name the schedule. New schedules are disabled until you enable them.
-3. Refresh your browser, then edit your dashboard and select **Add card → Light Ramps**. Choose the schedule in the card editor. No manual resource or YAML is needed.
+## Quick start
 
-4. In the same editor, set the schedule, turn on **Enabled**, and press Home Assistant's **Save** button. Use an administrator account. Disable any other schedule targeting the same lamps before enabling this one.
+1. **Download.** In HACS, add `https://github.com/atulrnt/ha-light-ramps` as a custom repository of type **Integration**, download it, then restart Home Assistant.
+2. **Create a schedule.** Go to **Settings → Devices & services → Add integration → Light Ramps**, pick a light and give the schedule a name.
+3. **Add the card.** Refresh your browser, edit a dashboard, select **Add card → Light Ramps** and choose your schedule.
+4. **Set and save.** Adjust the schedule, turn on **Enabled**, then press Home Assistant's **Save** button (administrator account).
 
-Only future scheduled steps run after a restart or edit; the integration does not replay missed commands or claim that a light physically reached the requested level. Avoid overlapping groups and individual lights controlled by different schedules. Device and transport behavior may vary.
+> [!IMPORTANT]
+> Turn off any automation or other schedule that controls the same lights, or they will fight each other.
+
+## Set up your day
+
+Everything is edited in the card's configuration, with a live preview next to it.
+
+![The card editor: schedule selection, title, time range and ramp settings, with the card preview on the right](docs/images/editor.png)
+
+<img src="docs/images/settings.png" width="460" alt="Schedule settings: start and end times, ramp duration and steps, curve, target brightness, color temperatures and the Enabled switch">
+
+| Setting | What it does |
+| --- | --- |
+| **Start lighting / Lights fully off** | When the day begins and ends, in Home Assistant's local time. It can cross midnight. |
+| **Ramp duration** | How long the fade up takes, and the fade down. Up to 2 hours; 0 switches directly. |
+| **Steps per ramp** | How many changes make up a fade, up to 60 and at least 30 seconds apart in the daily plan. |
+| **Brightness curve** | Linear, S-curve, gentle start or quick start. |
+| **Target brightness** | The level held between the two fades. |
+| **Lighting mode** | Brightness only, or white temperature or RGB color if your light supports it. The fade down reverses the colors. |
+| **Enabled** | Nothing is sent to your lights until this is on and saved. |
+
+After a restart or an edit, only future steps run; missed commands are not replayed.
 
 ## Configure schedules and cards
 
