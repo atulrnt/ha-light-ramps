@@ -8,7 +8,8 @@ Light Ramps is a custom Home Assistant integration for daily lighting schedules 
 - Shared ramp duration from 0 to 15 minutes in one-minute increments, then up to 120 minutes in five-minute increments. The available step count depends on the duration (up to 60), to space commands in a ramp by at least 30 seconds in the daily plan.
 - Linear, S-curve, gentle-start and quick-start brightness profiles. The descent reverses the brightness levels before switching off. There is no fixed 1% endpoint; the smallest representable nonzero level is set by the light's brightness scale. Adjacent steps may look identical on hardware with limited resolution.
 - Optional start and target white temperatures, or RGB colors, where the target advertises support. The sunset ramp reverses the endpoints. Brightness-only mode leaves color unchanged.
-- Bundled Lovelace card with a visual configuration editor, two-handle time slider, curve buttons, and collapsible controls. The color and brightness chart shows the planned output with a live position marker. Changing a draft does not operate any light.
+- Bundled Lovelace card that shows the planned color and brightness over the day, with a live progress marker. It fills the space you give it.
+- All schedule settings are edited in the card's visual editor (two-handle time slider, curve buttons, color controls) and saved with the card by Home Assistant's own **Save** button.
 
 ## Install
 
@@ -18,7 +19,7 @@ Light Ramps is not yet in the HACS default catalog. Add it as a custom repositor
 2. In **Settings → Devices & services → Add integration**, choose **Light Ramps**. Pick a dimmable light or a light group and name the schedule. New schedules are disabled until you enable them.
 3. Refresh your browser, then edit your dashboard and select **Add card → Light Ramps**. Choose the schedule in the card editor. No manual resource or YAML is needed.
 
-4. Set the schedule in the card, enable it, and save. Use an administrator account to manage schedules. Disable any other schedule targeting the same lamps before enabling this one.
+4. In the same editor, set the schedule, turn on **Enabled**, and press Home Assistant's **Save** button. Use an administrator account. Disable any other schedule targeting the same lamps before enabling this one.
 
 Only future scheduled steps run after a restart or edit; the integration does not replay missed commands or claim that a light physically reached the requested level. Avoid overlapping groups and individual lights controlled by different schedules. Device and transport behavior may vary.
 
@@ -26,34 +27,51 @@ Only future scheduled steps run after a restart or edit; the integration does no
 
 Add the **Light Ramps** integration again for each additional schedule. Give the schedules distinct names if you want to target them by name. Use `entry_id` to pin an exact Home Assistant config entry instead, or omit both to show the schedule selector when multiple schedules exist.
 
-Leave a gap between enabled schedules that control the same light. At save time, Light Ramps rejects overlapping or adjacent windows for shared targets or known group members. That check uses the members visible to Home Assistant at the time: it cannot detect hidden membership or changes after the save. Review your schedules if group membership changes. The dot shows the position of the saved schedule, not the brightness physically reported by the lamp.
+Leave a gap between enabled schedules that control the same light. Light Ramps does not apply settings whose window overlaps or touches another enabled schedule for shared targets or known group members. That check uses the members visible to Home Assistant at the time: it cannot detect hidden membership or later changes. Review your schedules if group membership changes. The dot shows the position of the applied schedule, not the brightness physically reported by the lamp.
 
-In a **Sections** view, resize the card in its **Layout** tab. To make it span a wider section, increase the section width and enable **Full width card**. The controls switch columns based on the actual width of the card, not the size of the screen.
+### The card is the source of truth
 
-Use the visual card editor to choose a schedule, set the title, start with the controls collapsed, prefill settings, or hide elements. The arrow on the card shows or hides its controls without changing the schedule. **Show code editor** still works if you prefer YAML:
+The `settings` block of a saved card is what the scheduler uses:
+
+- **One configuring card per schedule.** Other cards showing the same schedule should have no `settings`; they are view-only. Cards with different settings for one schedule are reported as a conflict.
+- **Removing a card does not stop its schedule.** The last applied settings stay. Turn **Enabled** off and save first if you want it to stop.
+- **Safety holds.** No card settings are applied while a dashboard has not loaded once since startup. Overlapping windows involving an unavailable light group are held. Held settings are re-checked at the next dashboard save. A rejected card stays saved and applies later if its blocker goes away.
+- **Upgrading.** Existing schedules keep running unchanged until a card with `settings` is saved. Existing cards without `settings` only display.
+- Invalid settings are not applied. The editor warns before you save, and the card says *Card settings not applied* afterwards.
+
+The editor adds `settings` only once you change a schedule control. Choosing another schedule removes the block, so one schedule's settings are never copied to another.
+
+### Card layout and options
+
+In a **Sections** view, resize the card in its **Layout** tab: the graph fills the rows you give it (4 by default, at least 2). To make it span a wider section, increase the section width and enable **Full width card**.
+
+A card with neither `entry_id` nor `schedule` shows the first schedule; choose one in the editor to change its settings. A new card stays inactive until you choose a schedule.
+
+**Show code editor** still works if you prefer YAML:
 
 ```yaml
 type: custom:light-ramps-card
 schedule: Aquarium daytime
 title: Aquarium lighting
-collapsed: true
-defaults:
+settings:
   start: "09:00"
   end: "17:00"
   duration: 60
   steps: 6
-  curve: smooth
-  mode: temperature
   brightness: 40
+  curve: smooth
+  enabled: true
+  mode: temperature
+  start_kelvin: 2700
+  end_kelvin: 5000
 hide:
-  - schedule
-  - mode
+  - times
 ```
 
-`defaults` seeds a local draft; it does not save the schedule or operate the light. The card still requires an explicit save. The supported defaults are `start`, `end` (quoted `HH:MM` or integer minutes after midnight), `duration`, `steps`, `brightness`, `curve` (`linear`, `smooth`, `gentle`, `quick`), `mode` (`brightness`, `temperature`, `rgb`), `start_kelvin`, `end_kelvin`, `start_rgb`, `end_rgb` (RGB arrays such as `[255, 160, 80]`), and `enabled`. Set Kelvin endpoints only within the selected light's advertised range; groups use the range shared by all members.
+`settings` accepts `start`, `end` (quoted `HH:MM` or integer minutes after midnight), `duration`, `steps`, `brightness`, `curve` (`linear`, `smooth`, `gentle`, `quick`), `enabled`, `mode` (`brightness`, `temperature`, `rgb`), `start_kelvin`, `end_kelvin`, `start_rgb` and `end_rgb` (RGB arrays such as `[255, 160, 80]`). Omitted fields take the scheduler defaults (09:00–17:00, 60 minutes, 6 steps, 40 %, linear, brightness only, **disabled**), not the values currently applied. Set Kelvin endpoints only within the selected light's advertised range; groups use the range shared by all members.
 
-Older `steps` presets above the new limit are capped in the draft without rewriting the card YAML. A new card without a selected schedule stays inactive and prompts you to choose one in its editor.
+`title` replaces the schedule name; an empty string hides it. `hide` can contain `title`, `times` (start and end labels) or `status` (the *Disabled* label; the graph stays dimmed).
 
-`hide` can contain any of `title`, `schedule`, `start`, `end`, `timeline`, `preview`, `duration`, `steps`, `curve`, `mode`, `start_kelvin`, `end_kelvin`, `start_rgb`, `end_rgb`, `brightness`, `enabled`, `save`, or `status`. Hiding a control does not change its value. For example, hide `save` for a card that does not offer a save action.
+Options from earlier versions are accepted and ignored: `defaults`, `collapsed`, and `hide` entries for controls that moved to the editor. `defaults` no longer applies; use `settings`.
 
 See [development and release checks](docs/development.md). Licensed under the [GNU General Public License, version 3](LICENSE).

@@ -14,14 +14,7 @@ import voluptuous as vol
 from homeassistant.components import websocket_api
 from homeassistant.components.frontend import add_extra_js_url
 from homeassistant.components.http import StaticPathConfig
-from homeassistant.components.light import (
-    ATTR_COLOR_TEMP_KELVIN,
-    ATTR_MAX_COLOR_TEMP_KELVIN,
-    ATTR_MIN_COLOR_TEMP_KELVIN,
-    ATTR_SUPPORTED_COLOR_MODES,
-    color_supported,
-    color_temp_supported,
-)
+from homeassistant.components.light import ATTR_COLOR_TEMP_KELVIN
 from homeassistant.components.light import DOMAIN as LIGHT_DOMAIN
 from homeassistant.config_entries import ConfigEntry, ConfigEntryState
 from homeassistant.const import (
@@ -33,123 +26,22 @@ from homeassistant.const import (
     STATE_UNKNOWN,
 )
 from homeassistant.core import Event, HomeAssistant, callback
-from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.event import async_track_point_in_utc_time
 from homeassistant.helpers.typing import ConfigType
 from homeassistant.setup import async_when_setup
 from homeassistant.util import dt as dt_util
 
-from .planner import (
-    Settings,
-    cycle_timeline,
-    is_off_deadline,
-    max_steps_for_duration,
-    next_event,
-    windows_conflict,
-)
+from .const import CONF_SETTINGS, DOMAIN
+from .lights import group_capabilities, light_members
+from .planner import Settings, cycle_timeline, is_off_deadline, next_event
+from .source import WIRE_TIME_FIELDS, CardSource, validate_settings
 
-DOMAIN = "light_ramps"
-CONF_SETTINGS = "settings"
 CARD_URL = "/light_ramps/light-ramps-card.js"
 EDITOR_URL = "/light_ramps/light-ramps-editor.js"
 # Allow normal event loop jitter, not catch-up after a stall or wall-clock jump.
 _MAX_LATENESS_SECONDS = 2
 _SERVICE_TIMEOUT_SECONDS = 5
 _LOGGER = logging.getLogger(__name__)
-
-
-@dataclass(frozen=True)
-class _Capabilities:
-    # None internally means capability information is incomplete, not unsupported.
-    temperature: bool | None
-    rgb: bool | None
-    min_kelvin: int | None = None
-    max_kelvin: int | None = None
-
-    def as_dict(self) -> dict[str, bool | int | None]:
-        """Expose only verified capabilities in the dashboard record."""
-        return {
-            "temperature": self.temperature is True,
-            "rgb": self.rgb is True,
-            "min_kelvin": self.min_kelvin,
-            "max_kelvin": self.max_kelvin,
-        }
-
-
-@callback
-def _light_members(hass: HomeAssistant, entity_id: str) -> set[str]:
-    """Expand HA light groups, deduplicating members and avoiding group loops."""
-    leaves: set[str] = set()
-    visited: set[str] = set()
-    pending = [entity_id]
-    while pending:
-        target = pending.pop()
-        if target in visited:
-            continue
-        visited.add(target)
-        state = hass.states.get(target)
-        members = state.attributes.get(ATTR_ENTITY_ID) if state else None
-        if (
-            isinstance(members, (list, tuple))
-            and members
-            and all(
-                isinstance(item, str) and item.startswith("light.") for item in members
-            )
-        ):
-            pending.extend(members)
-        else:
-            leaves.add(target)
-    return leaves
-
-
-@callback
-def _light_capabilities(hass: HomeAssistant, entity_id: str) -> _Capabilities:
-    """Read advertised modes, falling back to registry metadata while offline."""
-    state = hass.states.get(entity_id)
-    attrs: Mapping[str, Any] = state.attributes if state else {}
-    if (
-        not attrs.get(ATTR_SUPPORTED_COLOR_MODES)
-        and (state is None or state.state in (STATE_UNAVAILABLE, STATE_UNKNOWN))
-        and (registry_entry := er.async_get(hass).async_get(entity_id))
-    ):
-        attrs = registry_entry.capabilities or {}
-    modes = attrs.get(ATTR_SUPPORTED_COLOR_MODES)
-    if not isinstance(modes, (list, tuple, set, frozenset)) or not modes:
-        return _Capabilities(None, None)
-    rgb = color_supported(modes)
-    if not color_temp_supported(modes):
-        return _Capabilities(False, rgb)
-    minimum = attrs.get(ATTR_MIN_COLOR_TEMP_KELVIN)
-    maximum = attrs.get(ATTR_MAX_COLOR_TEMP_KELVIN)
-    if (
-        type(minimum) is not int
-        or type(maximum) is not int
-        or not 0 < minimum <= maximum
-    ):
-        return _Capabilities(None, rgb)
-    return _Capabilities(True, rgb, minimum, maximum)
-
-
-def _common_support(values: list[bool | None]) -> bool | None:
-    if False in values:
-        return False
-    return True if values and all(value is True for value in values) else None
-
-
-@callback
-def _capabilities(hass: HomeAssistant, targets: set[str]) -> _Capabilities:
-    """A group's color modes must work on every member; intersect Kelvin bounds."""
-    capabilities = [_light_capabilities(hass, target) for target in targets]
-    rgb = _common_support([item.rgb for item in capabilities])
-    temperature = _common_support([item.temperature for item in capabilities])
-    if temperature is not True:
-        return _Capabilities(temperature, rgb)
-    minima = [item.min_kelvin for item in capabilities if item.min_kelvin is not None]
-    maxima = [item.max_kelvin for item in capabilities if item.max_kelvin is not None]
-    minimum, maximum = max(minima), min(maxima)
-    if minimum > maximum:
-        return _Capabilities(False, rgb)
-    return _Capabilities(True, rgb, minimum, maximum)
 
 
 @dataclass(frozen=True)
@@ -277,10 +169,10 @@ class _Schedule:
         root = states.get(self.target)
         if root is None or root.state in (STATE_UNAVAILABLE, STATE_UNKNOWN):
             return
-        targets = _light_members(self.hass, self.target)
+        targets = light_members(self.hass, self.target)
         data = {} if payload is None else dict(payload)
         if payload is not None and self.settings.mode != "brightness":
-            capabilities = _capabilities(self.hass, targets)
+            capabilities = group_capabilities(self.hass, targets)
             if self.settings.mode == "rgb" and capabilities.rgb is not True:
                 return
             if self.settings.mode == "temperature":
@@ -302,7 +194,7 @@ class _Schedule:
                     continue
                 peer = entry.runtime_data
                 if peer is not self and is_off_deadline(peer.settings, local):
-                    targets.difference_update(_light_members(self.hass, peer.target))
+                    targets.difference_update(light_members(self.hass, peer.target))
 
         async def send(target: str) -> None:
             if not self._can_dispatch(command):
@@ -370,8 +262,9 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
         ]
     )
     async_when_setup(hass, "frontend", _async_register_card)
+    hass.data[DOMAIN] = CardSource(hass)
     websocket_api.async_register_command(hass, _ws_list)
-    websocket_api.async_register_command(hass, _ws_save)
+    websocket_api.async_register_command(hass, _ws_validate)
     return True
 
 
@@ -385,7 +278,22 @@ async def async_setup_entry(hass: HomeAssistant, entry: LightRampsEntry) -> bool
         hass.bus.async_listen(EVENT_CORE_CONFIG_UPDATE, schedule.core_config_updated)
     )
     schedule.replace(settings)
+    # Dashboards are read while any entry is loaded. A new or reloaded entry
+    # also picks up the cards which already name it.
+    entry.async_on_unload(hass.data[DOMAIN].attach(entry.entry_id))
+    entry.async_on_unload(entry.add_update_listener(_async_entry_updated))
     return True
+
+
+async def _async_entry_updated(hass: HomeAssistant, entry: LightRampsEntry) -> None:
+    """A renamed entry may now be named by a different card."""
+    hass.data[DOMAIN].request()
+
+
+async def async_remove_entry(hass: HomeAssistant, entry: LightRampsEntry) -> None:
+    """Re-evaluate cards which the removed schedule may have been blocking."""
+    if source := hass.data.get(DOMAIN):
+        source.request()
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: LightRampsEntry) -> bool:
@@ -405,26 +313,29 @@ def _record(
         steps = [(round(instant.timestamp() * 1000), offset) for instant, offset in timeline]
         active_window = {"start": steps[0][0], "end": steps[-1][0], "steps": steps}
     settings = profile.to_dict()
-    for wire, internal in _WIRE_TIME_FIELDS.items():
+    for wire, internal in WIRE_TIME_FIELDS.items():
         settings[wire] = settings.pop(internal)
     return {
         "entry_id": entry.entry_id,
         "title": entry.title,
         "settings": settings,
         "active_window": active_window,
-        "capabilities": _capabilities(
-            hass, _light_members(hass, entry.data[ATTR_ENTITY_ID])
+        "capabilities": group_capabilities(
+            hass, light_members(hass, entry.data[ATTR_ENTITY_ID])
         ).as_dict(),
+        "source": hass.data[DOMAIN].status(entry.entry_id),
     }
 
 
 @websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/list"})
 @websocket_api.require_admin
-@callback
-def _ws_list(
+@websocket_api.async_response
+async def _ws_list(
     hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict
 ) -> None:
-    """List all entries with current capabilities."""
+    """List all entries with current capabilities and dashboard status."""
+    # A list right after a dashboard save should describe that save.
+    await hass.data[DOMAIN].async_settle()
     now = dt_util.now()
     connection.send_result(
         msg["id"],
@@ -432,125 +343,25 @@ def _ws_list(
     )
 
 
-@callback
-def _conflicting_schedule(
-    hass: HomeAssistant, entry: LightRampsEntry, settings: Settings
-) -> LightRampsEntry | None:
-    if not settings.enabled:
-        return None
-    target = entry.data[ATTR_ENTITY_ID]
-    members = _light_members(hass, target)
-    for other in hass.config_entries.async_entries(DOMAIN):
-        if other is entry:
-            continue
-        try:
-            profile = Settings.from_storage(other.data.get(CONF_SETTINGS))
-        except ValueError:
-            # Malformed profiles cannot arm a timer.
-            continue
-        if not windows_conflict(settings, profile):
-            continue
-        other_target = other.data[ATTR_ENTITY_ID]
-        if target == other_target or members & _light_members(hass, other_target):
-            return other
-    return None
-
-
-def _color_profile(settings: Settings) -> tuple:
-    if settings.mode == "temperature":
-        return (settings.mode, settings.start_kelvin, settings.end_kelvin)
-    if settings.mode == "rgb":
-        return (settings.mode, settings.start_rgb, settings.end_rgb)
-    return (settings.mode,)
-
-
-_WIRE_TIME_FIELDS = {
-    "start": "start_minute",
-    "end": "end_minute",
-    "duration": "duration_minutes",
-}
-
-
 @websocket_api.websocket_command(
     {
-        vol.Required("type"): f"{DOMAIN}/save",
+        vol.Required("type"): f"{DOMAIN}/validate",
         vol.Required("entry_id"): str,
-        vol.Required("settings"): dict,
+        vol.Required("settings"): object,
     }
 )
 @websocket_api.require_admin
 @callback
-def _ws_save(
+def _ws_validate(
     hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict
 ) -> None:
-    """Validate settings before persisting, then re-arm without immediate dispatch."""
-    msg_id = msg["id"]
-    entry = hass.config_entries.async_get_entry(msg["entry_id"])
-    if entry is None or entry.domain != DOMAIN:
-        connection.send_error(msg_id, "not_found", "Light Ramps schedule not found")
-        return
-    try:
-        changes = msg["settings"]
-        if set(changes).intersection(_WIRE_TIME_FIELDS.values()):
-            raise ValueError("Use start, end and duration for schedule times")
-        updates = {_WIRE_TIME_FIELDS.get(key, key): value for key, value in changes.items()}
-        previous = Settings.from_storage(entry.data[CONF_SETTINGS])
-        if "duration_minutes" in updates and "steps" not in updates:
-            # A duration edit may reduce capacity, but an explicitly supplied
-            # count is a new setting and must pass validation without clamping.
-            updates["steps"] = min(
-                previous.steps, max_steps_for_duration(updates["duration_minutes"])
-            )
-        settings = Settings.from_dict({**previous.to_dict(), **updates})
-    except (TypeError, ValueError) as err:
-        connection.send_error(msg_id, "invalid_settings", str(err))
-        return
-
-    if conflict := _conflicting_schedule(hass, entry, settings):
-        connection.send_error(
-            msg_id,
-            "schedule_conflict",
-            f'This window overlaps or touches "{conflict.title}" on a shared light. '
-            "Leave a gap between enabled schedules.",
-        )
-        return
-
-    color_changed = _color_profile(previous) != _color_profile(settings)
-    # Disabling an existing profile must still work when a light goes offline or
-    # changes capabilities. Newly edited colors must be valid even in a draft.
-    if settings.mode != "brightness" and (settings.enabled or color_changed):
-        targets = _light_members(hass, entry.data[ATTR_ENTITY_ID])
-        capabilities = _capabilities(hass, targets)
-        temperature = settings.mode == "temperature"
-        supported = capabilities.temperature if temperature else capabilities.rgb
-        if supported is None:
-            connection.send_error(
-                msg_id, "capabilities_unavailable", "Light capabilities are unavailable"
-            )
-            return
-        if not supported:
-            connection.send_error(
-                msg_id,
-                "unsupported_mode",
-                "The target does not support this color mode",
-            )
-            return
-        if temperature:
-            minimum, maximum = capabilities.min_kelvin, capabilities.max_kelvin
-            assert minimum is not None and maximum is not None
-            assert settings.start_kelvin is not None and settings.end_kelvin is not None
-            endpoints = (settings.start_kelvin, settings.end_kelvin)
-            if not all(minimum <= value <= maximum for value in endpoints):
-                connection.send_error(
-                    msg_id,
-                    "invalid_settings",
-                    f"Kelvin endpoints must be between {minimum} and {maximum}",
-                )
-                return
-
-    updated = hass.config_entries.async_update_entry(
-        entry, data={**entry.data, CONF_SETTINGS: settings.to_dict()}
+    """Say whether card settings would be accepted, without applying them."""
+    problem = validate_settings(hass, msg["entry_id"], msg["settings"])
+    connection.send_result(
+        msg["id"],
+        {
+            "valid": problem is None,
+            "code": problem.code if problem else None,
+            "message": problem.message if problem else None,
+        },
     )
-    if updated and entry.state is ConfigEntryState.LOADED:
-        entry.runtime_data.replace(settings)
-    connection.send_result(msg_id, _record(hass, entry, dt_util.now()))
