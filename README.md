@@ -26,8 +26,6 @@ Everything is edited in the card's configuration, with a live preview next to it
 
 ![The card editor: schedule selection, title, time range and ramp settings, with the card preview on the right](docs/images/editor.png)
 
-<img src="docs/images/settings.png" width="460" alt="Schedule settings: start and end times, ramp duration and steps, curve, target brightness, color temperatures and the Enabled switch">
-
 | Setting | What it does |
 | --- | --- |
 | **Start lighting / Lights fully off** | When the day begins and ends, in Home Assistant's local time. It can cross midnight. |
