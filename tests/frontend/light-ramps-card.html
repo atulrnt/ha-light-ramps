@@ -5,7 +5,7 @@
 <title>Light Ramps card — isolated browser tests</title>
 <style>
   body { font: 16px system-ui, sans-serif; margin: 0; }
-  #fixture { margin: 0 auto; max-width: 100%; }
+  #fixture { margin: 0 auto; }
   #results { white-space: pre-wrap; }
 </style>
 <!-- Open this file in a browser. All Home Assistant calls are recorded mocks. -->
@@ -16,621 +16,469 @@
 <pre id="results" role="status">Running…</pre>
 <script>
   const base = {
-    start: 540, end: 1020, duration: 60, steps: 6, brightness: 40, curve: 'linear', enabled: false,
+    start: 540, end: 1020, duration: 60, steps: 6, brightness: 40, curve: 'linear', enabled: true,
     mode: 'brightness', start_kelvin: null, end_kelvin: null, start_rgb: null, end_rgb: null,
   };
   const full = { temperature: true, rgb: true, min_kelvin: 2202, max_kelvin: 6535 };
   const plain = { temperature: false, rgb: false, min_kelvin: null, max_kelvin: null };
-  const entry = (entry_id, title, capabilities, settings = {}) => ({
-    entry_id, title, capabilities, settings: { ...base, ...settings },
+  const entry = (entry_id, title, capabilities = plain, settings = {}, extra = {}) => ({
+    entry_id, title, capabilities, settings: { ...base, ...settings }, ...extra,
   });
-  const records = [entry('a', 'Entry <b>A</b>', full), entry('b', 'Entry B', plain, { brightness: 20 })];
+  const records = [entry('a', 'Entry <b>A</b>', full), entry('b', 'Entry B', plain, { brightness: 20, enabled: false })];
   const fixture = document.querySelector('#fixture');
   const results = document.querySelector('#results');
   const tests = [];
   const test = (name, fn) => tests.push([name, fn]);
   function assert(value, message) { if (!value) throw new Error(message); }
-  function equal(actual, expected) {
-    assert(JSON.stringify(actual) === JSON.stringify(expected), `Expected ${JSON.stringify(expected)}, got ${JSON.stringify(actual)}`);
+  function equal(actual, expected, message = '') {
+    assert(JSON.stringify(actual) === JSON.stringify(expected), `${message} Expected ${JSON.stringify(expected)}, got ${JSON.stringify(actual)}`);
   }
-  const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
-  test('automatic and legacy resources only register one picker entry', () => {
-    equal(window.customCards.filter(({ type }) => type === 'light-ramps-card')
-      .map(({ name }) => name), ['Light Ramps']);
-  });
-  const options = (select) => [...select.options].map((item) => item.value);
-  const curves = (get) => [...get('curve').querySelectorAll('button')];
-  const clickCurve = (get, name) => curves(get).find((button) => button.dataset.curve === name).click();
-  const selectedCurve = (get) => curves(get).find((button) => button.getAttribute('aria-pressed') === 'true')?.dataset.curve;
+  const tick = () => new Promise((resolve) => realSetTimeout(resolve, 0));
+  const realSetTimeout = window.setTimeout.bind(window);
+  const every = [];
   const hidden = (element) => !element.getClientRects().length;
-  const edits = (el, value, type = 'input') => {
-    el.value = value;
-    el.dispatchEvent(new Event(type, { bubbles: true }));
-  };
-  async function mount(config = {}, overrides = {}) {
+
+  async function mount(config = {}, { list, hass: extra, preview, height, width = 355 } = {}) {
     const calls = [];
     const hass = {
       user: { id: 'mock-admin', is_admin: true }, locale: { language: 'en' },
       async callWS(message) {
         calls.push(structuredClone(message));
-        if (message.type === 'light_ramps/list') return overrides.list ? overrides.list() : structuredClone(records);
-        if (message.type === 'light_ramps/save' && overrides.save) return overrides.save(message);
-        throw new Error(`Unexpected call ${message.type}`);
+        every.push(message.type);
+        if (message.type !== 'light_ramps/list') throw new Error(`Unexpected call ${message.type}`);
+        return list ? list() : structuredClone(records);
       },
-      ...overrides.hass,
+      ...extra,
     };
     const card = document.createElement('light-ramps-card');
-    fixture.style.width = '355px';
-    if (overrides.append) fixture.append(card);
-    else fixture.replaceChildren(card);
+    fixture.style.width = `${width}px`;
+    card.style.height = height ? `${height}px` : '';
     card.setConfig({ type: 'custom:light-ramps-card', ...config });
+    if (preview !== undefined) card.preview = preview;
+    fixture.replaceChildren(card);
     card.hass = hass;
     await tick();
     const get = (id) => card.shadowRoot.getElementById(id);
-    return { card, hass, get, calls, status: () => get('status').textContent };
+    const graph = get('graph');
+    const g = (id) => graph.shadowRoot.getElementById(id);
+    return {
+      card, hass, get, g, graph, calls,
+      status: () => get('status').textContent,
+      path: () => g('profile').getAttribute('d'),
+    };
   }
 
-  test('registration, pinned entry, and capability and range limits', async () => {
-    const { card, get, calls } = await mount({ entry_id: 'a' });
-    equal(calls, [{ type: 'light_ramps/list' }]);
+  // Capture the intervals and the long timeouts so a test can fire them itself.
+  async function fakeTimers(run) {
+    const names = ['setInterval', 'clearInterval', 'setTimeout', 'clearTimeout'];
+    const original = names.map((name) => window[name]);
+    const real = original.map((fn) => fn.bind(window));
+    const intervals = new Map();
+    const timeouts = new Map();
+    let id = 1e6;
+    fixture.replaceChildren(); // Let earlier cards release their real timers first.
+    window.setInterval = (fn, delay) => (intervals.set(++id, { fn, delay }), id);
+    window.clearInterval = (handle) => { if (!intervals.delete(handle)) real[1](handle); };
+    window.setTimeout = (fn, delay) => delay >= 100 ? (timeouts.set(++id, { fn, delay }), id) : real[2](fn, delay);
+    window.clearTimeout = (handle) => { if (!timeouts.delete(handle)) real[3](handle); };
+    const timers = {
+      delays: () => [...intervals.values()].map(({ delay }) => delay).sort((a, b) => a - b),
+      waiting: () => [...timeouts.values()].map(({ delay }) => delay),
+      async every(delay) {
+        for (const timer of [...intervals.values()]) if (timer.delay === delay) timer.fn();
+        await tick();
+      },
+      async next() {
+        const [handle, timer] = timeouts.entries().next().value;
+        timeouts.delete(handle);
+        await timer.fn();
+        await tick();
+        return timer.delay;
+      },
+    };
+    try {
+      await run(timers);
+    } finally {
+      fixture.replaceChildren();
+      names.forEach((name, i) => { window[name] = original[i]; });
+    }
+  }
+  async function at(now, run) {
+    const real = Date.now;
+    let value = now;
+    Date.now = () => value;
+    try {
+      await run((next) => { value = next; });
+    } finally {
+      Date.now = real;
+    }
+  }
+
+  test('automatic and legacy resources only register one picker entry', () => {
+    equal(window.customCards.filter(({ type }) => type === 'light-ramps-card').map(({ name }) => name), ['Light Ramps']);
+  });
+
+  test('the card is display only: no form controls, eyebrow or buttons in any state', async () => {
+    const states = [
+      await mount({ entry_id: 'a' }),
+      await mount({}),
+      await mount({ entry_id: 'b' }),
+      await mount({ entry_id: 'missing' }),
+      await mount({ require_selection: true }),
+      await mount({}, { list: () => { throw { code: 'offline' }; } }),
+    ];
+    for (const { card, graph } of states) {
+      for (const root of [card.shadowRoot, graph.shadowRoot]) {
+        equal(root.querySelectorAll('input,select,button,textarea,details,[role=switch],[tabindex],.eyebrow').length, 0);
+      }
+    }
+    const { get } = states[0];
+    fixture.replaceChildren(states[0].card);
     equal(get('title').textContent, 'Entry <b>A</b>');
     equal(get('title').childElementCount, 0);
-    assert(get('entryRow').hidden && get('save').disabled && get('temperature').hidden && get('rgb').hidden, 'Initial controls');
-    equal(options(get('mode')), ['brightness', 'temperature', 'rgb']);
-    equal(curves(get).map((button) => button.dataset.curve), ['linear', 'smooth', 'gentle', 'quick']);
-    equal(card.getGridOptions(), { columns: 'full', min_columns: 6, rows: 'auto' });
-    for (const [id, min, max, step] of [['start', 0, 1439, 1], ['end', 0, 1439, 1], ['duration', 0, 36, 1],
-      ['steps', 1, 60, 1], ['brightness', 1, 100, 1], ['start_kelvin', 2202, 6535, 1]]) {
-      equal([get(id).min, get(id).max, get(id).step], [min, max, step].map(String));
+    equal([get('startTime').textContent, get('endTime').textContent], ['09:00', '17:00']);
+    equal(states[0].card.getGridOptions(), { columns: 'full', min_columns: 6, rows: 4, min_rows: 2 });
+    equal(states[0].card.getCardSize(), 4);
+  });
+
+  test('no background, border or shadow surrounds the graph', async () => {
+    const { card, graph, g } = await mount({ entry_id: 'a' });
+    const nodes = [graph, g('svg'), g('svg').parentElement, graph.parentElement];
+    for (const node of nodes) {
+      const style = getComputedStyle(node);
+      equal([style.backgroundColor, style.backgroundImage, style.borderTopWidth, style.borderLeftWidth, style.boxShadow],
+        ['rgba(0, 0, 0, 0)', 'none', '0px', '0px', 'none'], node.tagName);
     }
-    assert(get('start_kelvin').style.getPropertyValue('--track').startsWith('linear-gradient'), 'Missing Kelvin track');
-    card.setConfig({ entry_id: 'b' });
-    equal(options(get('mode')), ['brightness']);
-    assert(get('modeRow').hidden && get('temperature').hidden && get('rgb').hidden, 'Unsupported controls visible');
-    card.setConfig({ entry_id: 'missing' });
-    assert(get('settings').hidden && get('status').textContent.includes('not found'), 'Missing entry should not fall back');
+    assert(card.shadowRoot.querySelector('ha-card').contains(graph), 'Graph left the card');
   });
 
-  test('per-entry drafts, HA churn, and language changes keep live controls intact', async () => {
-    const { card, hass, get, calls } = await mount();
-    assert(!get('entryRow').hidden, 'Expected a schedule selector');
-    const brightness = get('brightness');
-    brightness.focus();
-    edits(brightness, 95);
-    for (let i = 0; i < 10; i++) card.hass = { ...hass, states: { mock: i } };
-    assert(card.shadowRoot.activeElement === brightness && get('brightness') === brightness, 'Focus/control replaced after HA update');
-    equal(brightness.value, '95');
-    card.hass = { ...hass, locale: { language: 'fr-CA' } };
-    equal(get('save').textContent, 'Valider les réglages');
-    edits(get('entry'), 'b', 'change');
-    edits(get('brightness'), 33);
-    edits(get('entry'), 'a', 'change');
-    equal(get('brightness').value, '95');
-    edits(get('entry'), 'b', 'change');
-    equal(get('brightness').value, '33');
-    equal(calls, [{ type: 'light_ramps/list' }]);
+  test('the graph fills fixed Sections rows and keeps a sensible height when automatic', async () => {
+    const rows = (n) => n * 56 + (n - 1) * 8;
+    for (const title of [undefined, '']) {
+      for (const width of [190, 355, 800]) {
+        for (const n of [2, 3, 4, 8]) {
+          const { card, get, graph } = await mount({ entry_id: 'a', ...(title === '' ? { title } : {}) }, { width, height: rows(n) });
+          const where = `rows ${n}, width ${width}, title ${title}`;
+          const box = card.getBoundingClientRect();
+          const body = get('body');
+          const chart = graph.getBoundingClientRect();
+          const times = get('times').getBoundingClientRect();
+          assert(Math.abs(box.height - rows(n)) < .5, `${where}: card height ${box.height}`);
+          assert(body.scrollHeight <= body.clientHeight && body.scrollWidth <= body.clientWidth, `${where}: overflow`);
+          assert(Math.abs(chart.width - (width - 32)) < .5, `${where}: graph width ${chart.width}`);
+          assert(Math.abs(box.bottom - 12 - times.bottom) < 1, `${where}: empty space below`);
+          assert(Math.abs(times.top - 4 - chart.bottom) < 1, `${where}: gap under graph`);
+          const header = hidden(get('header')) ? 0 : get('header').getBoundingClientRect().height + 4;
+          assert(Math.abs(chart.top - box.top - 12 - header) < 1, `${where}: gap above graph`);
+          assert(chart.height >= 40, `${where}: graph only ${chart.height}px`);
+          const svg = graph.shadowRoot.getElementById('svg').getBoundingClientRect();
+          assert(Math.abs(svg.height - (chart.height - 10)) < 1 && Math.abs(svg.width - chart.width) < 1, `${where}: svg not stretched`);
+        }
+      }
+    }
+    const auto = await mount({ entry_id: 'a' });
+    assert(Math.abs(auto.graph.getBoundingClientRect().height - 120) < .5, 'Automatic height changed');
+    assert(auto.card.getBoundingClientRect().height < 200, 'Automatic card is too tall');
   });
 
-  test('exact graph, zero duration, one step, midnight, and invalid window', async () => {
-    const { get, calls, status } = await mount({}, {
-      list: () => [entry('overnight', 'Overnight', plain, { start: 1320, end: 120, steps: 2, brightness: 100 })],
-    });
-    const path = () => get('profile').getAttribute('d');
-    assert(parseFloat(get('periodA').style.width) > 0 && parseFloat(get('periodB').style.width) > 0, 'Midnight rail not split');
-    assert(get('phase').textContent.includes('midnight'), 'Overnight label');
-    equal(path(), 'M0 55 H4.00 V29.40 H77.00 V4.00 H223.00 V4.00 H259.50 V29.40 H296.00 V55.00 H300');
+  test('saved graph, midnight, one step, direct ramps and curve shapes', async () => {
+    let settings = { start: 1320, end: 120, steps: 2, brightness: 100 };
+    const draw = async (change) => {
+      settings = { ...settings, ...change };
+      return mount({ entry_id: 'a' }, { list: () => [entry('a', 'Night', plain, settings)] });
+    };
+    let view = await draw({});
+    equal(view.path(), 'M0 55 H4.00 V29.40 H77.00 V4.00 H223.00 V4.00 H259.50 V29.40 H296.00 V55.00 H300');
+    equal([view.get('startTime').textContent, view.get('endTime').textContent], ['22:00', '02:00']);
     for (const [curve, start] of [['smooth', '29.40'], ['gentle', '42.20'], ['quick', '16.80']]) {
-      clickCurve(get, curve);
-      assert(path().startsWith(`M0 55 H4.00 V${start}`) && path().endsWith(`H259.50 V${start} H296.00 V55.00 H300`), curve);
+      view = await draw({ curve });
+      assert(view.path().startsWith(`M0 55 H4.00 V${start}`), curve);
     }
-    edits(get('steps'), 1);
-    equal(path(), 'M0 55 H4.00 V4.00 H296.00 V55.00 H300');
-    edits(get('steps'), 2);
-    edits(get('duration'), 0);
-    equal(path(), 'M0 55 H4.00 V4.00 H296.00 V55.00 H300');
-    edits(get('duration'), 16); // 20 minutes
-    edits(get('endTime'), '22:10');
-    equal(get('end').value, '1330');
-    assert(get('save').disabled && status().includes('fit inside') && !path(), 'Overlap allowed');
-    edits(get('end'), 1320);
-    equal(get('endTime').value, '22:00');
-    assert(get('save').disabled && status().includes('different') && !path(), 'Equal start and end allowed');
-    edits(get('endTime'), '');
-    assert(get('save').disabled && status().includes('valid start'), 'Blank time allowed');
-    get('save').click();
-    equal(calls.length, 1);
+    view = await draw({ curve: 'linear', steps: 1 });
+    equal(view.path(), 'M0 55 H4.00 V4.00 H296.00 V55.00 H300');
+    view = await draw({ duration: 0 });
+    equal(view.path(), 'M0 55 H4.00 V4.00 H296.00 V55.00 H300');
+    view = await draw({ end: 1320 });
+    assert(hidden(view.graph) && view.status().includes('cannot be drawn'), 'Impossible window drawn');
   });
 
-  test('only explicit save sends settings; RGB/Kelvin values and server readback', async () => {
-    let complete;
-    const { card, hass, get, calls, status } = await mount({}, {
-      save: (message) => new Promise((resolve) => {
-        complete = () => resolve(entry(message.entry_id, 'Canonical title', full, { ...message.settings, brightness: 45 }));
-      }),
-    });
-    edits(get('mode'), 'temperature', 'change');
-    assert(!get('temperature').hidden && get('rgb').hidden, 'Temperature panels');
-    equal([get('start_kelvin').value, get('end_kelvin').value], ['2202', '6535']);
-    edits(get('end_kelvin'), 5001);
-    edits(get('mode'), 'rgb', 'change');
-    assert(get('temperature').hidden && !get('rgb').hidden, 'RGB panels');
-    edits(get('start_rgb'), '#1256ff');
-    edits(get('end_rgb'), '#abcdef');
-    get('enabled').click();
-    equal(calls.length, 1);
-    assert(!get('save').disabled, 'Valid changes not writable');
-    get('save').click();
-    card.hass = { ...hass, states: {} };
-    get('save').click();
-    assert(get('entry').disabled && get('save').disabled, 'In-flight controls not disabled');
-    equal(calls, [{ type: 'light_ramps/list' }, { type: 'light_ramps/save', entry_id: 'a', settings: {
-      enabled: true, mode: 'rgb', start_kelvin: 2202, end_kelvin: 5001,
-      start_rgb: [18, 86, 255], end_rgb: [171, 205, 239],
-    } }]);
-    complete();
-    await tick();
-    equal(get('brightness').value, '45');
-    equal(get('title').textContent, 'Canonical title');
-    assert(get('save').disabled && status() === 'Settings saved.', 'Server readback not reflected');
+  test('planned color and intensity: RGB stops, reverse sunset, Kelvin and theme color', async () => {
+    const show = (settings) => mount({ entry_id: 'a' }, { list: () => [entry('a', 'Color', full, {
+      steps: 3, brightness: 50, curve: 'gentle', ...settings,
+    })] });
+    const stops = (view) => [...view.g('profilePaint').children];
+    const colors = (view) => stops(view).map((stop) => stop.getAttribute('stop-color'));
+    let view = await show({ mode: 'rgb', start_rgb: [255, 0, 0], end_rgb: [0, 1, 255] });
+    equal(colors(view), ['#ff0000', '#ff0000', '#800080', '#800080', '#0001ff', '#0001ff', '#0001ff',
+      '#0001ff', '#800080', '#800080', '#ff0000', '#ff0000', '#ff0000']);
+    assert(+stops(view)[0].getAttribute('stop-opacity') < +stops(view)[4].getAttribute('stop-opacity'), 'Line did not brighten');
+    view = await show({ mode: 'temperature', start_kelvin: 2202, end_kelvin: 6535 });
+    assert(new Set([colors(view)[0], colors(view)[2], colors(view)[4]]).size === 3, 'Kelvin was not approximated');
+    view = await show({});
+    assert(colors(view).every((color) => color === 'var(--lr-accent)'), 'Brightness-only preview ignored theme hue');
+    view.card.shadowRoot.querySelector('ha-card').style.setProperty('--primary-color', '#3412ac');
+    equal(getComputedStyle(stops(view)[0]).stopColor, 'rgb(52, 18, 172)');
   });
 
-  test('a stale card saves only its edit and adopts the merged settings', async () => {
-    const color = { mode: 'rgb', start_rgb: [18, 86, 255], end_rgb: [171, 205, 239] };
-    let server = entry('a', 'Entry A', full, { enabled: true, ...color });
-    const ws = {
-      list: () => [structuredClone(server)],
-      save: ({ settings }) => {
-        server = { ...server, settings: { ...server.settings, ...settings } };
-        return structuredClone(server);
-      },
-    };
-    const first = await mount({ entry_id: 'a' }, ws);
-    const second = await mount({ entry_id: 'a' }, { ...ws, append: true });
-    edits(second.get('brightness'), 65);
-    edits(second.get('start_rgb'), '#1256fe');
-    edits(second.get('start_rgb'), '#1256ff'); // Reverting an RGB field leaves it untouched.
-    first.get('enabled').click();
-    clickCurve(first.get, 'gentle');
-    first.get('save').click();
-    await tick();
-    equal(first.calls[1].settings, { curve: 'gentle', enabled: false });
-    assert(second.get('enabled').checked, 'Second card should still have its stale view');
-    second.get('save').click();
-    await tick();
-    equal(second.calls[1].settings, { brightness: 65 });
-    equal(server.settings, { ...base, brightness: 65, curve: 'gentle', ...color });
-    assert(!second.get('enabled').checked && second.get('save').disabled, 'Merged settings not reflected');
-    equal(selectedCurve(second.get), 'gentle');
-    edits(second.get('steps'), 5);
-    second.get('save').click();
-    await tick();
-    equal(second.calls[2].settings, { steps: 5 });
-  });
-
-  test('disabling an offline lamp does not require its RGB capabilities', async () => {
-    const offline = { ...plain, temperature: null, rgb: null };
-    const color = { mode: 'rgb', start_rgb: [18, 86, 255], end_rgb: [171, 205, 239] };
-    const enabled = entry('a', 'Entry A', offline, { enabled: true, ...color });
-    const { get, calls, status } = await mount({ entry_id: 'a' }, {
-      list: () => [enabled],
-      save: ({ settings }) => entry('a', 'Entry A', plain, { ...enabled.settings, ...settings }),
-    });
-    assert(get('save').disabled && get('rgb').hidden, 'Unsupported profile should not be editable');
-    get('enabled').click();
-    assert(!get('save').disabled, 'Cannot disable schedule while capabilities are unavailable');
-    get('save').click();
-    await tick();
-    equal(calls[1].settings, { enabled: false });
-    assert(!get('enabled').checked && get('save').disabled && status() === 'Settings saved.', 'Disable not reflected');
-    get('enabled').click();
-    assert(get('save').disabled && status().includes('supported lighting mode'), 'Re-enabling unsupported RGB was allowed');
-  });
-
-  test('narrowed Kelvin bounds allow disabling, not editing an invalid color profile', async () => {
-    const narrower = { ...full, min_kelvin: 2700, max_kelvin: 5000 };
-    let server = entry('a', 'Entry A', narrower, {
-      enabled: true, mode: 'temperature', start_kelvin: 2202, end_kelvin: 6000,
-    });
-    const { get, calls, status } = await mount({ entry_id: 'a' }, {
-      list: () => [server],
-      save: ({ settings }) => {
-        server = { ...server, settings: { ...server.settings, ...settings } };
-        return server;
-      },
-    });
-    get('enabled').click();
-    assert(!get('save').disabled, 'Changed bounds prevented disabling the untouched profile');
-    get('save').click();
-    await tick();
-    equal(calls[1].settings, { enabled: false });
-    equal([server.settings.start_kelvin, server.settings.end_kelvin], [2202, 6000]);
-    get('enabled').click();
-    assert(get('save').disabled, 'Out-of-range profile could be re-enabled');
-    get('enabled').click();
-    edits(get('start_kelvin'), 3000);
-    assert(get('save').disabled && status().includes('supported lighting mode'), 'Invalid color edit allowed on disabled profile');
-    get('save').click();
-    equal(calls.length, 2);
-    edits(get('end_kelvin'), 4500);
-    assert(!get('save').disabled, 'Valid color edit not allowed on disabled profile');
-    get('save').click();
-    await tick();
-    equal(calls[2].settings, { start_kelvin: 3000, end_kelvin: 4500 });
-  });
-
-  test('read-only, rejected saves, and user change cannot silently discard or leak drafts', async () => {
-    let fail = { code: 'internal_error' };
-    const { card, hass, get, calls, status } = await mount({}, { save: async () => { throw fail; } });
-    card.hass = { ...hass, user: { ...hass.user, is_admin: false } };
-    assert(get('brightness').disabled && get('save').disabled, 'Non-admin can edit or save');
-    get('save').click();
-    equal(calls.length, 1);
-    card.hass = hass;
-    edits(get('brightness'), 77);
-    get('save').click();
-    await tick();
-    equal(get('brightness').value, '77');
-    assert(!get('save').disabled && status().includes('still here'), 'Failed save lost draft or retry');
-    fail = { code: 'unauthorized' };
-    get('save').click();
-    await tick();
-    card.hass = { ...hass, states: {} };
-    equal(get('brightness').value, '77');
-    assert(get('save').disabled && status().includes('denied permission'), 'Unauthorized save was not locked');
-    card.hass = { ...hass, user: { id: 'another-admin', is_admin: true } };
-    await tick();
-    equal(get('brightness').value, '40');
-    equal(calls.map((call) => call.type), ['light_ramps/list', 'light_ramps/save', 'light_ramps/save', 'light_ramps/list']);
-  });
-
-  test('schedule conflicts retain the draft and explain the overlap in English and French', async () => {
-    const { card, hass, get, status } = await mount({}, { save: async () => { throw { code: 'schedule_conflict' }; } });
-    edits(get('brightness'), 77);
-    get('save').click();
-    await tick();
-    assert(status().includes('overlaps or touches') && get('status').classList.contains('error'), 'Missing conflict error');
-    card.hass = { ...hass, locale: { language: 'fr' } };
-    assert(status().includes('chevauche ou touche') && !get('save').disabled, 'French conflict message or retry missing');
-    equal(get('brightness').value, '77');
-  });
-
-  test('a save response from the previous administrator cannot replace the reloaded draft', async () => {
-    let complete;
-    const { card, hass, get, calls } = await mount({ defaults: { steps: 4 } }, {
-      save: () => new Promise((resolve) => { complete = resolve; }),
-    });
-    edits(get('brightness'), 88);
-    get('save').click();
-    card.hass = { ...hass, user: { id: 'next-admin', is_admin: true } };
-    await tick();
-    equal(get('brightness').value, '40');
-    equal(get('steps').value, '4');
-    complete(entry('a', 'Old user response', full, { brightness: 88 }));
-    await tick();
-    equal(get('brightness').value, '40');
-    equal(get('title').textContent, records[0].title);
-    assert(!get('save').disabled, 'Stale request changed the next administrator’s draft or lock');
-    equal(calls.map(({ type }) => type), ['light_ramps/list', 'light_ramps/save', 'light_ramps/list']);
-  });
-
-  test('initial list errors and permission denial are recoverable', async () => {
-    let fail = true;
-    const { get, status, calls } = await mount({}, { list: () => {
-      if (fail) throw { code: 'offline' };
-      return [];
-    } });
-    assert(!get('retry').hidden && get('settings').hidden && status().includes('Could not load'), 'Load retry not offered');
-    fail = false;
-    get('retry').click();
-    await tick();
-    equal(calls.length, 2);
-    assert(get('retry').hidden && get('settings').hidden && status().includes('No light ramp'), 'Empty list not reflected');
-    const denied = await mount({}, { hass: { user: { id: 'non-admin', is_admin: false } }, list: () => {
-      throw { code: 'unauthorized' };
-    } });
-    assert(denied.get('retry').hidden && denied.get('save').disabled && denied.status().includes('administrators'), 'List denial ignored');
-  });
-
-  test('responsive layout and two independently hit-testable native thumbs', async () => {
-    const { card, get } = await mount({ entry_id: 'a' });
-    edits(get('mode'), 'temperature', 'change');
-    const check = (width) => {
-      fixture.style.width = `${width}px`;
-      get('timeline').scrollIntoView({ block: 'center' });
-      const root = card.getBoundingClientRect();
-      const body = get('settings').closest('.body');
-      assert(body.scrollWidth <= root.width, `Horizontal overflow at ${width}px`);
-      for (const id of ['start', 'end']) {
-        const thumb = get(id);
-        const { left, top, width: w, height: h } = thumb.getBoundingClientRect();
-        const x = left + 10 + (w - 20) * thumb.valueAsNumber / 1439;
-        assert(card.shadowRoot.elementFromPoint(x, top + h / 2) === thumb, `${id} not independently hit-testable at ${width}px`);
-      }
-      const stacked = get('end_kelvin').getBoundingClientRect().top > get('start_kelvin').getBoundingClientRect().top;
-      const stepsStacked = get('steps').getBoundingClientRect().top > get('duration').getBoundingClientRect().top + 8;
-      if (root.width === width) {
-        equal(stacked, width <= 420);
-        equal(stepsStacked, width <= 420);
-      }
-    };
-    check(190);
-    check(320);
-    check(560);
-    check(190);
-    fixture.style.width = '355px';
-    get('start').scrollIntoView();
-  });
-
-  test('exact schedule names and entry IDs reject missing, ambiguous and conflicting selectors', async () => {
-    const { card, get, status } = await mount({ schedule: 'Entry B' }, {
-      list: () => [...records, entry('c', records[0].title, plain)],
-    });
-    equal(get('entry').value, 'b');
-    assert(get('entryRow').hidden, 'Name selection should pin the entry');
-    card.setConfig({ schedule: 'Entry B', entry_id: 'b' });
-    equal(get('entry').value, 'b');
-    card.setConfig({ schedule: 'Entry B', entry_id: 'a' });
-    assert(hidden(get('settings')) && status().includes('different entries'), 'Selectors conflicted');
-    card.setConfig({ schedule: 'Entry B ' });
-    assert(hidden(get('settings')) && status().includes('not found'), 'Name silently normalized');
-    card.setConfig({ schedule: records[0].title, entry_id: 'a' });
-    assert(hidden(get('settings')) && status().includes('more than one'), 'Duplicate title was not rejected');
+  test('a disabled schedule is dimmed and labelled, in English and French', async () => {
+    const { card, hass, get, g, graph } = await mount({ entry_id: 'b' });
+    equal(get('badge').textContent, 'Disabled');
+    assert(!hidden(get('badge')) && getComputedStyle(graph).opacity === '0.4', 'Disabled schedule looks enabled');
+    assert(hidden(g('cursor')) && g('profile').getAttribute('d'), 'Disabled graph missing or live');
+    card.hass = { ...hass, locale: { language: 'fr-CA' } };
+    equal(get('badge').textContent, 'Désactivé');
+    card.setConfig({ entry_id: 'b', hide: ['status'] });
+    assert(get('badge').getBoundingClientRect().width <= 1 && getComputedStyle(graph).opacity === '0.4', 'hide status');
     card.setConfig({ entry_id: 'a' });
-    equal(get('entry').value, 'a');
-    card.setConfig({ entry_id: 'a ' });
-    assert(hidden(get('settings')) && status().includes('not found'), 'ID silently normalized');
-    const duplicate = await mount({ entry_id: 'a' }, { list: () => [records[0], records[0]] });
-    assert(hidden(duplicate.get('settings')) && duplicate.status().includes('more than one'), 'Duplicate ID accepted');
+    assert(hidden(get('badge')) && getComputedStyle(graph).opacity === '1', 'Enabled schedule still dimmed');
   });
 
-  test('YAML defaults prefill every field, stay isolated, and are not replayed after save or reset', async () => {
-    const config = { defaults: {
-      start: '22:15', end: 125, duration: 30, steps: 4, brightness: 76, curve: 'smooth', mode: 'temperature',
-      start_kelvin: 2350, end_kelvin: 5001, start_rgb: [18, 53, 65], end_rgb: [100, 125, 150], enabled: true,
-    } };
-    const { card, get, calls, status } = await mount(config, {
-      save: ({ entry_id, settings }) => entry(entry_id, records[0].title, full, { ...settings, brightness: 73 }),
-    });
-    equal(calls.length, 1);
-    equal([get('startTime').value, get('endTime').value], ['22:15', '02:05']);
-    equal(['duration', 'steps', 'brightness', 'mode', 'start_kelvin', 'end_kelvin', 'start_rgb', 'end_rgb']
-      .map((key) => get(key).value), ['18', '4', '76', 'temperature', '2350', '5001', '#123541', '#647d96']);
-    equal(get('durationValue').textContent, '30 min');
-    assert(get('enabled').checked && selectedCurve(get) === 'smooth' && !get('save').disabled, 'Defaults did not mark draft changed');
-    edits(get('entry'), 'b', 'change');
-    assert(get('save').disabled && status().includes('supported lighting mode'), 'Unsupported mode escaped validation');
-    get('reset').click();
-    equal(get('brightness').value, '20');
-    edits(get('entry'), 'a', 'change');
-    equal(get('brightness').value, '76');
-    get('save').click();
-    await tick();
-    equal(Object.entries(calls[1].settings).sort(), Object.entries({ ...config.defaults, start: 1335 }).sort());
-    card.setConfig(config);
-    edits(get('entry'), 'b', 'change');
-    equal(get('brightness').value, '20');
-    edits(get('entry'), 'a', 'change');
-    equal(get('brightness').value, '73');
-    assert(get('save').disabled && get('reset').disabled, 'Defaults replayed after canonical save');
-    const fresh = await mount({ entry_id: 'a' });
-    equal(fresh.get('brightness').value, '40');
-  });
-
-  test('edited YAML defaults update only pristine drafts and do not send writes', async () => {
-    const { card, get, calls } = await mount({ defaults: { steps: 4, brightness: 70 } });
-    const values = () => ['steps', 'brightness'].map((key) => get(key).value);
-    equal(values(), ['4', '70']);
-    card.setConfig({ defaults: { brightness: 60 } }); // Removed steps revert to the saved value.
-    equal(values(), ['6', '60']);
-    edits(get('brightness'), 85);
-    edits(get('entry'), 'b', 'change');
-    equal(values(), ['6', '60']);
-    get('reset').click();
-    equal(values(), ['6', '20']);
-    card.setConfig({ defaults: { steps: 5, brightness: 50 } });
-    equal(values(), ['5', '50']);
-    edits(get('entry'), 'a', 'change');
-    equal(values(), ['6', '85']);
-    card.setConfig({ defaults: { brightness: 50, steps: 5 }, hide: ['title'] });
-    equal(values(), ['6', '85']);
-    equal(calls, [{ type: 'light_ramps/list' }]);
-  });
-
-  test('defaults and hide reject malformed values, and hidden fields are still validated', async () => {
-    const { card, get, calls, status } = await mount({
-      hide: ['start', 'end', 'timeline'], defaults: { start: '17:00', end: '17:00' },
-    });
-    for (const config of [
-      { entry_id: false }, { schedule: ' ' }, { defaults: null }, { defaults: [] }, { defaults: { nonexistent: 1 } },
-      ...Object.entries({ start: '09:60', end: '24:00', duration: 16, steps: 0, brightness: 101, curve: 'S',
-        mode: 'bogus', start_kelvin: 0, end_kelvin: '5000', start_rgb: [1, 2], end_rgb: [1, 2, 256], enabled: 'false' })
-        .map(([key, val]) => ({ defaults: { [key]: val } })),
-      { defaults: { start: '9:00' } }, { defaults: { end: 1440 } }, { hide: null }, { hide: 'title' }, { hide: ['unknown'] },
-      { title: false }, { collapsed: 'true' }, { require_selection: 1 },
-    ]) {
+  test('title, times and status hide keys; old keys and options are ignored', async () => {
+    const { card, get } = await mount({ entry_id: 'a', title: '<em>Mine</em>' });
+    equal(get('title').textContent, '<em>Mine</em>');
+    equal(get('title').childElementCount, 0);
+    card.setConfig({ entry_id: 'a', title: '' });
+    assert(hidden(get('header')), 'Empty title kept a header');
+    card.setConfig({ entry_id: 'a', hide: ['title', 'times'] });
+    assert(hidden(get('title')) && hidden(get('times')) && !hidden(get('graph')), 'hide ignored');
+    const old = ['schedule', 'start', 'end', 'timeline', 'preview', 'duration', 'steps', 'curve', 'mode',
+      'start_kelvin', 'end_kelvin', 'start_rgb', 'end_rgb', 'brightness', 'enabled', 'save'];
+    card.setConfig({ entry_id: 'a', hide: old, collapsed: 'nonsense', defaults: { bogus: 1 } });
+    assert(!hidden(get('title')) && !hidden(get('times')) && !hidden(get('graph')), 'Old keys changed the card');
+    for (const config of [{ entry_id: false }, { schedule: ' ' }, { hide: null }, { hide: 'title' }, { hide: ['typo'] },
+      { title: false }, { require_selection: 1 }, { settings: null }, { settings: [] }, { settings: 'x' }]) {
       let threw = false;
       try { card.setConfig(config); } catch { threw = true; }
       assert(threw, `Accepted invalid YAML: ${JSON.stringify(config)}`);
     }
-    assert(get('save').disabled && status().includes('different'), 'Hiding controls bypassed validation');
-    get('save').click();
+  });
+
+  test('selection by name and ID, with missing, ambiguous and conflicting messages', async () => {
+    const { card, get, status } = await mount({ schedule: 'Entry B' }, {
+      list: () => [...records, entry('c', records[0].title)],
+    });
+    equal(get('title').textContent, 'Entry B');
+    for (const [config, message] of [
+      [{ schedule: 'Entry B', entry_id: 'a' }, 'different entries'], [{ schedule: 'Entry B ' }, 'not found'],
+      [{ schedule: records[0].title }, 'more than one'], [{ entry_id: 'a ' }, 'not found'],
+    ]) {
+      card.setConfig(config);
+      assert(hidden(get('graph')) && status().includes(message), message);
+    }
+    card.setConfig({ entry_id: 'a' });
+    assert(!hidden(get('graph')) && !status(), 'Valid selection did not recover');
+    const duplicate = await mount({ entry_id: 'a' }, { list: () => [records[0], records[0]] });
+    assert(hidden(duplicate.get('graph')) && duplicate.status().includes('more than one'), 'Duplicate ID accepted');
+    const empty = await mount({}, { list: () => [] });
+    assert(empty.status().includes('No light ramp'), 'Empty list');
+    const first = await mount({});
+    equal(first.get('title').textContent, 'Entry <b>A</b>', 'Unpinned card');
+  });
+
+  test('picker stub waits for an explicit schedule and returns the registered editor', async () => {
+    customElements.define('light-ramps-card-editor', class extends HTMLElement {});
+    const type = customElements.get('light-ramps-card');
+    equal((await type.getConfigElement()).localName, 'light-ramps-card-editor');
+    const stub = type.getStubConfig();
+    equal(stub, { require_selection: true });
+    const { card, get, calls, status } = await mount(stub);
+    assert(hidden(get('graph')) && status().includes('Choose a schedule in the card editor'), 'Stub selected a schedule');
+    equal(calls, []);
+    card.setConfig({ ...stub, schedule: 'Entry B' });
+    await tick();
+    assert(!hidden(get('graph')), 'Explicit target was ignored');
+  });
+
+  test('preview draws unsaved card settings; otherwise applied settings are drawn', async () => {
+    const config = { entry_id: 'a', settings: { start: '10:00', end: '11:00', duration: 0, steps: 1, enabled: false } };
+    const applied = await mount({ entry_id: 'a' });
+    const applied_path = applied.path();
+    const { card, get, path, calls, status } = await mount(config, { preview: true });
+    equal([get('startTime').textContent, get('endTime').textContent], ['10:00', '11:00']);
+    equal(path(), 'M0 55 H4.00 V34.60 H296.00 V55.00 H300');
+    equal(get('badge').textContent, 'Disabled');
+    equal(status(), '');
+    card.setConfig({ entry_id: 'a', settings: { start: '10:00', end: '10:00' } });
+    assert(hidden(get('graph')) && status().includes('cannot be drawn'), 'Invalid preview not explained');
+    card.setConfig(config);
+    card.preview = false;
+    equal(path(), applied_path);
+    equal([get('startTime').textContent, get('endTime').textContent], ['09:00', '17:00']);
     equal(calls.length, 1);
-    get('reset').click();
-    assert(get('save').disabled && !status(), 'Reset did not restore saved settings');
   });
 
-  test('every hide key targets its complete control; one visible time handle stays labelled', async () => {
-    const { card, get } = await mount({}, { list: () => [
-      entry('a', 'Temperature', full, { mode: 'temperature', start_kelvin: 2800, end_kelvin: 5800 }),
-      entry('b', 'RGB', full, { mode: 'rgb', start_rgb: [1, 2, 3], end_rgb: [50, 60, 70] }),
-    ] });
-    const controls = {
-      title: ['title'], schedule: ['entry'], start: ['startTime', 'start'], end: ['endTime', 'end'],
-      timeline: ['timeline', 'start', 'end'], preview: ['graph'], duration: ['duration', 'durationValue'],
-      steps: ['steps'], curve: ['curve'], mode: ['mode'], start_kelvin: ['start_kelvin', 'start_kelvinValue'],
-      end_kelvin: ['end_kelvin', 'end_kelvinValue'], start_rgb: ['start_rgb'], end_rgb: ['end_rgb'],
-      brightness: ['brightness'], enabled: ['enabled'], save: ['save', 'reset'],
-    };
-    for (const [field, ids] of Object.entries(controls)) {
-      edits(get('entry'), field.endsWith('_rgb') ? 'b' : 'a', 'change');
-      assert(ids.every((id) => !hidden(get(id))), `Expected visible ${field}`);
-      card.setConfig({ hide: [field] });
-      assert(ids.every((id) => hidden(get(id))), `Failed to hide ${field}`);
-      if (field === 'start') {
-        assert(!hidden(get('end')) && !hidden(get('timeline')), 'Hiding start hid the timeline or end');
-        equal(get('end').getAttribute('aria-labelledby'), 'endLabel');
-        equal(get('end').getAttribute('aria-valuetext'), '17:00');
-      }
-      card.setConfig({});
-    }
-    card.setConfig({ hide: ['status'] });
-    edits(get('brightness'), 90);
-    assert(get('status').classList.contains('sr-only') && get('status').getAttribute('aria-live') === 'polite'
-      && get('status').textContent.includes('Unsaved'), 'Hidden status lost its announcements');
-  });
+  test('saved card settings are refetched at 0.5, 2 and 5 s, then reported as not applied', () => fakeTimers(async (timers) => {
+    let record = entry('a', 'Entry A', plain, {}, { source: { state: 'none', code: null, message: null, dashboards: [] } });
+    const settings = { ...base, start: '10:00', end: '17:00' };
+    const { card, get, calls, status } = await mount({ entry_id: 'a' }, { list: () => [structuredClone(record)] });
+    equal(timers.waiting(), [], 'View-only card retried');
+    card.setConfig({ entry_id: 'a', settings });
+    equal(await timers.next(), 500);
+    equal(await timers.next(), 2000);
+    equal(status(), '', 'Warned too early');
+    record.source = { state: 'invalid', code: 'schedule_conflict', message: 'raw', dashboards: [null] };
+    equal(await timers.next(), 5000);
+    equal(calls.length, 4);
+    equal(status(), 'Card settings not applied. The window overlaps or touches another schedule on the same light.');
+    assert(!hidden(get('status')) && !hidden(get('graph')) && get('body').scrollHeight <= get('body').clientHeight, 'Message layout');
+    equal(timers.waiting(), []);
+    equal(get('startTime').textContent, '09:00', 'Unapplied settings were drawn outside preview');
+    record.source = { state: 'conflict', code: 'conflicting_cards', message: 'raw', dashboards: [null, 'x'] };
+    await timers.every(60_000);
+    equal(status(), 'Card settings not applied. Another card configures this schedule differently.');
+    // The scheduler catches up: the periodic refresh clears the warning.
+    record = { ...record, settings: { ...base, start: 600 }, source: { state: 'applied', code: null, message: null, dashboards: [null] } };
+    await timers.every(60_000);
+    equal(status(), '');
+    equal(get('startTime').textContent, '10:00');
+  }));
 
-  test('Kelvin defaults and controls use each selected lamp range, including a fixed value', async () => {
-    const fixed = { ...full, min_kelvin: 4100, max_kelvin: 4100 };
-    const { get, status } = await mount({ defaults: { mode: 'temperature' } }, { list: () => [
-      records[0], entry('fixed', 'Fixed', fixed), records[1],
-    ] });
-    const ranges = () => ['start_kelvin', 'end_kelvin'].map((key) => {
-      const control = get(key);
-      return [control.min, control.max, control.value, control.disabled];
-    });
-    equal(ranges(), [['2202', '6535', '2202', false], ['2202', '6535', '6535', false]]);
-    edits(get('entry'), 'fixed', 'change');
-    equal(ranges(), [['4100', '4100', '4100', true], ['4100', '4100', '4100', true]]);
-    assert(!get('save').disabled, 'Equal bound prefill was not valid');
-    edits(get('entry'), 'b', 'change');
-    assert(hidden(get('start_kelvin')) && !get('start_kelvin').hasAttribute('min') && get('save').disabled, 'Inapplicable or stale limits');
-    assert(status().includes('supported lighting mode'), 'Unavailable color mode was not explained');
-    edits(get('entry'), 'a', 'change');
-    equal(ranges(), [['2202', '6535', '2202', false], ['2202', '6535', '6535', false]]);
-    const bad = await mount({ defaults: { mode: 'temperature', start_kelvin: 4099 } }, {
-      list: () => [entry('fixed', 'Fixed', fixed)],
-    });
-    assert(bad.get('save').disabled && !hidden(bad.get('start_kelvinFixed')), 'Out-of-range default silently coerced');
-    bad.get('start_kelvinFixed').click();
-    assert(!bad.get('save').disabled, 'Cannot adopt the only actual supported Kelvin value');
-  });
+  test('a save picked up by a retry updates the card without a warning', () => fakeTimers(async (timers) => {
+    let record = entry('a', 'Entry A');
+    const { card, get, status } = await mount({ entry_id: 'a' }, { list: () => [structuredClone(record)] });
+    card.setConfig({ entry_id: 'a', settings: { ...base, end: '18:00' } });
+    record = entry('a', 'Entry A', plain, { end: 1080 });
+    await timers.next();
+    equal(get('endTime').textContent, '18:00');
+    equal([timers.waiting(), status()], [[], '']);
+  }));
 
-  test('curve buttons have accessible names, unique easing shapes and a single selected value', async () => {
-    const { card, get, hass } = await mount({ defaults: { curve: 'gentle' } });
-    const buttons = curves(get);
-    equal(buttons.map((b) => b.getAttribute('aria-label')), ['Linear', 'S-curve', 'Gentle start', 'Quick start']);
-    assert(buttons.every((b) => b.type === 'button' && b.tabIndex === 0), 'Not native keyboard targets');
-    equal(new Set(buttons.map((b) => b.querySelector('path').getAttribute('d'))).size, 4);
-    equal(selectedCurve(get), 'gentle');
-    buttons[3].focus();
-    buttons[3].click();
-    assert(card.shadowRoot.activeElement === buttons[3], 'Focus lost after selecting a curve');
-    equal(buttons.map((b) => b.getAttribute('aria-pressed')), ['false', 'false', 'false', 'true']);
-    card.hass = { ...hass, locale: { language: 'fr' } };
-    equal(buttons[3].getAttribute('aria-label'), 'Départ rapide');
-  });
+  test('omitted card fields use scheduler defaults; unknown keys count as unapplied', () => fakeTimers(async (timers) => {
+    const off = entry('a', 'Entry A', plain, { enabled: false, duration: 1, steps: 2 });
+    await mount({ entry_id: 'a', settings: { duration: 1 } }, { list: () => [off] });
+    equal(timers.waiting(), [], 'Defaults differ from the scheduler');
+    const typo = await mount({ entry_id: 'a', settings: { duration: 1, brightnes: 3 } }, { list: () => [off] });
+    equal(timers.waiting(), [500]);
+    typo.card.remove();
+    equal(timers.waiting(), [], 'Retry survived disconnect');
+    equal(timers.delays(), [], 'Interval survived disconnect');
+    fixture.append(typo.card);
+    await tick();
+    equal(timers.waiting(), [500], 'Reattached card stopped checking');
+  }));
 
-  test('saved overnight position uses HA time, redraws each tick and cleans up on detach', async () => {
-    const realNow = Date.now;
-    const realInterval = window.setInterval;
-    const realClear = window.clearInterval;
-    let now = Date.parse('2025-01-08T04:20:00Z'); // 23:20 yesterday in New York.
-    let draw;
-    let cleared = 0;
-    Date.now = () => now;
-    window.setInterval = (fn, delay) => { equal(delay, 1000); draw = fn; return 123456; };
-    window.clearInterval = (id) => { if (id === 123456) cleared++; else realClear(id); };
-    let card;
-    try {
-      const mounted = await mount({}, { hass: { config: { time_zone: 'America/New_York' } }, list: () => [
-        entry('night', 'Night', plain, { enabled: true, start: 1380, end: 120, brightness: 100, steps: 3 }),
-      ] });
-      card = mounted.card;
-      const { get, calls } = mounted;
-      const pos = () => cursorAt(get);
-      assert(!hidden(get('cursor')) && typeof draw === 'function', 'Clock did not start');
-      equal(pos(), ['36.44', '38.00']);
-      now += 20 * 60_000;
-      draw();
-      equal(pos(), ['68.89', '21.00']);
-      now += 50 * 60_000;
-      draw();
-      equal(pos(), ['150.00', '4.00']);
-      get('enabled').click(); // Dirty disabled draft must not stop the saved schedule cursor.
-      assert(!hidden(get('cursor')), 'Draft enable state affected saved cursor');
-      edits(get('brightness'), 75);
-      assert(!hidden(get('savedProfile')), 'Saved profile not distinguishable from the edited graph');
-      equal(pos(), ['150.00', '4.00']);
-      now += 90 * 60_000;
-      draw();
-      assert(hidden(get('cursor')) && hidden(get('savedProfile')), 'Dot lingered at end of overnight window');
-      equal(calls.length, 1);
-      card.remove();
-      equal(cleared, 1);
-      fixture.append(card);
-      assert(typeof draw === 'function', 'Clock did not restart on reattachment');
-      card.setConfig({ hide: ['preview'] });
-      assert(hidden(get('cursor')), 'Hidden preview showed cursor');
-      equal(cleared, 2);
-    } finally {
-      card?.remove();
-      Date.now = realNow;
-      window.setInterval = realInterval;
-      window.clearInterval = realClear;
-    }
-  });
+  test('periodic refresh, keep-last-data on errors, and permission handling', () => fakeTimers(async (timers) => {
+    let response = () => [entry('a', 'First')];
+    const { card, hass, get, calls, status } = await mount({ entry_id: 'a' }, { list: () => response() });
+    equal(timers.delays(), [1000, 60_000]);
+    response = () => [entry('a', 'Second')];
+    await timers.every(60_000);
+    equal(get('title').textContent, 'Second');
+    response = () => { throw { code: 'offline' }; };
+    await timers.every(60_000);
+    assert(!hidden(get('graph')) && !status(), 'Transient refresh error discarded the graph');
+    response = () => { throw { code: 'unauthorized' }; };
+    await timers.every(60_000);
+    assert(hidden(get('graph')) && status().includes('administrators'), 'Permission loss ignored');
+    const count = calls.length;
+    await timers.every(60_000);
+    equal(calls.length, count, 'Denied card kept polling');
+    response = () => [entry('a', 'Back')];
+    card.hass = { ...hass, user: { id: 'mock-admin', is_admin: false } };
+    card.hass = hass;
+    await tick();
+    equal(get('title').textContent, 'Back');
+    card.remove();
+    equal(timers.delays(), []);
+    response = () => [entry('a', 'Reattached')];
+    fixture.append(card);
+    await tick();
+    equal(get('title').textContent, 'Reattached');
+    equal(timers.delays(), [1000, 60_000]);
+  }));
+
+  test('an initial failure retries by itself without a button', () => fakeTimers(async (timers) => {
+    let fail = true;
+    const { get, status, calls, card, hass } = await mount({}, { list: () => {
+      if (fail) throw { code: 'offline' };
+      return records;
+    } });
+    assert(status().includes('Retrying') && get('status').classList.contains('error'), 'No load error');
+    for (let i = 0; i < 5; i++) card.hass = { ...hass, states: { i } };
+    equal(calls.length, 1, 'HA churn hammered the backend');
+    fail = false;
+    await timers.every(60_000);
+    assert(!hidden(get('graph')) && !status(), 'Did not recover');
+  }));
+
+  test('late and previous-user responses never replace newer data', () => fakeTimers(async (timers) => {
+    const pending = [];
+    const { card, hass, get } = await mount({ entry_id: 'a' }, { list: () => new Promise((resolve) => pending.push(resolve)) });
+    await timers.every(60_000);
+    equal(pending.length, 2);
+    pending[1]([entry('a', 'Newer')]);
+    await tick();
+    pending[0]([entry('a', 'Older')]);
+    await tick();
+    equal(get('title').textContent, 'Newer');
+    await timers.every(60_000);
+    card.hass = { ...hass, user: { id: 'next-admin', is_admin: true } };
+    equal(pending.length, 4);
+    assert(hidden(get('graph')), 'Previous user data still shown');
+    pending[2]([entry('a', 'Previous user')]);
+    await tick();
+    assert(hidden(get('graph')), 'Previous user response applied');
+    pending[3]([entry('a', 'Next user')]);
+    await tick();
+    equal(get('title').textContent, 'Next user');
+  }));
 
   const windowFrom = (day, rows) => {
     const steps = rows.map(([time, offset]) => [Date.parse(`${day}T${time}Z`), offset]);
     return { start: steps[0][0], end: steps.at(-1)[0], steps };
   };
-  const cursorAt = (get) => [parseFloat(get('cursor').style.left) * 3, parseFloat(get('cursor').style.top) * 0.6]
-    .map((coordinate) => coordinate.toFixed(2));
-  const noLive = (get) => hidden(get('cursor')) && hidden(get('liveLabel')) && hidden(get('savedProfile'));
+  // Cursor position in viewBox units.
+  const cursorAt = (g) => {
+    const [, top, , height] = g('svg').getAttribute('viewBox').split(' ').map(Number);
+    return [parseFloat(g('cursor').style.left) * 3, parseFloat(g('cursor').style.top) * height / 100 + top]
+      .map((coordinate) => coordinate.toFixed(2));
+  };
+  const noLive = (g) => hidden(g('cursor'));
 
-  test('authoritative start, exclusive end, expiry, and null never fall back to the wall clock', async () => {
-    const realNow = Date.now;
-    let now = Date.parse('2025-01-08T08:30:00Z'); // HA sees 09:30, but API says the cycle is not active yet.
-    Date.now = () => now;
-    try {
-      const timed = entry('timed', 'Timed', plain, { enabled: true, start: 540, end: 600, duration: 0, steps: 1, brightness: 80 });
-      timed.active_window = windowFrom('2025-01-08', [['09:00:00', 0], ['10:00:00', 3600]]);
-      const direct = entry('direct', 'One step', plain, { enabled: true, start: 540, end: 600, duration: 30, steps: 1 });
-      const { card, get, calls } = await mount({}, { hass: { config: { time_zone: 'Europe/Paris' } }, list: () => [
-        timed, direct, { ...timed, entry_id: 'unavailable', active_window: null },
-        { ...timed, entry_id: 'off', settings: { ...timed.settings, enabled: false }, active_window: null },
+  test('saved overnight position uses HA time, redraws each tick and cleans up on detach', () => fakeTimers((timers) =>
+    at(Date.parse('2025-01-08T04:20:00Z'), async (setNow) => { // 23:20 yesterday in New York.
+      let now = Date.parse('2025-01-08T04:20:00Z');
+      const later = async (minutes) => { now += minutes * 60_000; setNow(now); await timers.every(1000); };
+      const { card, g, calls } = await mount({}, { hass: { config: { time_zone: 'America/New_York' } }, list: () => [
+        entry('night', 'Night', plain, { start: 1380, end: 120, brightness: 100, steps: 3 }),
       ] });
-      assert(noLive(get), 'Local schedule overrode authoritative upcoming cycle');
-      now += 60 * 60_000;
-      card._drawCursor();
-      assert(!hidden(get('liveLabel')), 'API window was ignored outside HA wall window');
-      equal(cursorAt(get), ['150.00', '14.20']);
-      now = timed.active_window.end;
-      card._drawCursor();
-      assert(noLive(get), 'Authoritative end should be exclusive');
-      now = Date.parse('2025-01-09T08:30:00Z');
-      card._drawCursor();
-      assert(noLive(get), 'Expired API window replayed tomorrow’s local cycle');
-      edits(get('entry'), 'unavailable', 'change');
-      assert(noLive(get), 'Explicit null fell back despite the unavailable schedule');
-      edits(get('entry'), 'direct', 'change');
-      assert(!hidden(get('cursor')), 'One step missing the authoritative field did not use legacy fallback');
-      equal(cursorAt(get), ['150.00', '34.60']);
-      edits(get('entry'), 'off', 'change');
-      get('enabled').click();
-      assert(noLive(get) && get('profile').getAttribute('d'), 'Draft-only enabled setting started cursor or erased preview');
+      assert(!noLive(g), 'Clock did not start');
+      equal(cursorAt(g), ['36.44', '38.00']);
+      await later(20);
+      equal(cursorAt(g), ['68.89', '21.00']);
+      await later(50);
+      equal(cursorAt(g), ['150.00', '4.00']);
+      await later(90);
+      assert(noLive(g), 'Dot lingered at end of overnight window');
       equal(calls.length, 1);
-    } finally {
-      Date.now = realNow;
-    }
-  });
+      card.remove();
+      equal(timers.delays(), []);
+    })));
 
-  test('DST gaps and folds follow UTC step boundaries at their nominal graph offsets', async () => {
-    const realNow = Date.now;
-    let now = Date.parse('2025-03-09T06:45:00Z');
-    Date.now = () => now;
-    try {
-      const setting = { enabled: true, brightness: 100, duration: 60, steps: 3 };
+  test('authoritative start, exclusive end, expiry, and null never fall back to the wall clock', () =>
+    at(Date.parse('2025-01-08T08:30:00Z'), async (setNow) => { // HA sees 09:30, but the API says not active yet.
+      const timed = entry('timed', 'Timed', plain, { start: 540, end: 600, duration: 0, steps: 1, brightness: 80 });
+      timed.active_window = windowFrom('2025-01-08', [['09:00:00', 0], ['10:00:00', 3600]]);
+      const direct = entry('direct', 'One step', plain, { start: 540, end: 600, duration: 30, steps: 1 });
+      const list = () => [timed, direct, { ...timed, entry_id: 'unavailable', active_window: null }];
+      const { card, graph, g } = await mount({ entry_id: 'timed' }, { hass: { config: { time_zone: 'Europe/Paris' } }, list });
+      assert(noLive(g), 'Local schedule overrode authoritative upcoming cycle');
+      graph.drawCursor(Date.parse('2025-01-08T09:30:00Z'));
+      equal(cursorAt(g), ['150.00', '14.20']);
+      graph.drawCursor(timed.active_window.end);
+      assert(noLive(g), 'Authoritative end should be exclusive');
+      graph.drawCursor(Date.parse('2025-01-09T08:30:00Z'));
+      assert(noLive(g), 'Expired API window replayed tomorrow’s local cycle');
+      setNow(Date.parse('2025-01-08T08:30:00Z'));
+      card.setConfig({ entry_id: 'unavailable' });
+      assert(noLive(g), 'Explicit null fell back despite the unavailable schedule');
+      card.setConfig({ entry_id: 'direct' });
+      equal(cursorAt(g), ['150.00', '34.60']);
+    }));
+
+  test('DST gaps and folds follow UTC step boundaries; the dot stays round when resized', () =>
+    at(Date.parse('2025-03-09T06:45:00Z'), async () => {
+      const setting = { brightness: 100, duration: 60, steps: 3 };
       const spring = entry('spring', 'Spring gap', plain, { ...setting, start: 90, end: 240 });
       spring.active_window = windowFrom('2025-03-09', [
         ['06:30:00', 0], ['07:00:00', 5400], ['07:20:00', 6600], ['07:40:00', 7800], ['08:00:00', 9000],
@@ -640,192 +488,67 @@
         ['04:30:00', 0], ['05:00:00', 1800], ['05:30:00', 3600], ['07:30:00', 7200],
         ['07:50:00', 8400], ['08:10:00', 9600], ['08:30:00', 10800],
       ]);
-      const { card, get } = await mount({}, { list: () => [spring, fall] }); // No HA timezone needed for UTC steps.
+      const { card, graph, g } = await mount({ entry_id: 'spring' }, { list: () => [spring, fall] });
       const check = (stamp, x, y) => {
-        now = Date.parse(stamp);
-        card._drawCursor();
-        assert(!hidden(get('cursor')) && !hidden(get('liveLabel')), 'Mapped step did not show a live cursor');
-        equal(cursorAt(get), [x, y]);
+        graph.drawCursor(Date.parse(stamp));
+        assert(!noLive(g), 'Mapped step did not show a live cursor');
+        equal(cursorAt(g), [x, y]);
       };
       check('2025-03-09T06:45:00Z', '33.20', '38.00'); // Stay on the first plateau before the gap.
       check('2025-03-09T06:59:59.999Z', '62.40', '38.00'); // Skip later nominal steps only at the jump.
       check('2025-03-09T07:00:00Z', '179.20', '4.00');
-      for (const width of [190, 320, 560]) {
+      for (const [width, height] of [[190, 120], [355, 248], [800, 500]]) {
         fixture.style.width = `${width}px`;
-        const chart = get('graph').getBoundingClientRect();
-        const dot = get('cursor').getBoundingClientRect();
-        const near = (a, b) => Math.abs(a - b) < 0.1;
-        assert(chart.width > width - 80 && chart.width < width, 'Chart did not span card');
-        assert(near(dot.width, 9) && near(dot.height, 9) && getComputedStyle(get('cursor')).borderRadius === '50%',
-          `Rendered dot is distorted at ${width}px`);
-        assert(near((dot.left + dot.width / 2 - chart.left) / chart.width * 300, 179.20)
-          && near((dot.top + dot.height / 2 - chart.top) / chart.height * 60, 4), 'Dot no longer tracks the chart when resized');
+        card.style.height = `${height}px`;
+        const chart = g('svg').getBoundingClientRect();
+        const dot = g('cursor').getBoundingClientRect();
+        const near = (a, b) => Math.abs(a - b) < .6;
+        assert(near(dot.width, 10) && near(dot.height, 10) && getComputedStyle(g('cursor')).borderRadius === '50%',
+          `Dot distorted at ${width}×${height}`);
+        assert(near(dot.left + dot.width / 2, chart.left + chart.width * 179.20 / 300)
+          // The peak sits just under the top: the vertical scale follows the schedule's maximum.
+          && near(dot.top + dot.height / 2, chart.top + chart.height * .08 / 1.08), `Dot left the line at ${width}×${height}`);
+        equal(getComputedStyle(g('profile')).vectorEffect, 'non-scaling-stroke');
       }
       check('2025-03-09T07:20:00Z', '218.13', '21.00');
-      edits(get('entry'), 'fall', 'change');
+      card.setConfig({ entry_id: 'fall' });
       check('2025-11-02T05:30:00Z', '101.33', '4.00');
       check('2025-11-02T06:30:00Z', '150.00', '4.00'); // The repeated 01:30 must not replay the rise.
       check('2025-11-02T07:50:00Z', '231.11', '21.00');
-    } finally {
-      Date.now = realNow;
-    }
-  });
+    }));
 
-  test('fractional nominal steps advance at the mapped millisecond, not at a rounded graph boundary', async () => {
+  test('fractional nominal steps advance at the mapped millisecond', async () => {
     const start = Date.parse('2025-01-08T09:00:00Z');
-    const timed = entry('timed', 'Timed', plain, { enabled: true, start: 540, end: 660, duration: 60, brightness: 100, steps: 8 });
+    const timed = entry('timed', 'Timed', plain, { start: 540, end: 660, brightness: 100, steps: 8 });
     const offset = 3600 / 7;
     const boundary = start + Math.round(offset * 1000);
     timed.active_window = { start, end: start + 7_200_000, steps: [
       [start, 0], [boundary, offset], [start + Math.round(2 * offset * 1000), 2 * offset],
     ] };
-    const { card, get } = await mount({}, { list: () => [timed] });
-    card._drawCursor(boundary - 1);
-    equal(cursorAt(get), ['24.86', '48.60']);
-    card._drawCursor(boundary);
-    equal(cursorAt(get), ['24.86', '42.20']);
+    const { graph, g } = await mount({}, { list: () => [timed] });
+    graph.drawCursor(boundary - 1);
+    equal(cursorAt(g), ['24.86', '48.60']);
+    graph.drawCursor(boundary);
+    equal(cursorAt(g), ['24.86', '42.20']);
   });
 
-  test('an open card refreshes an expired window without discarding its draft', async () => {
-    const realNow = Date.now;
+  test('an open card refreshes an expired window', () => fakeTimers((timers) => {
     const first = windowFrom('2025-01-08', [['09:00:00', 0], ['10:00:00', 3600]]);
     const next = windowFrom('2025-01-09', [['09:00:00', 0], ['10:00:00', 3600]]);
-    let active = first;
-    let now = first.start;
-    Date.now = () => now;
-    try {
-      const saved = entry('timed', 'Timed', plain, { enabled: true, start: 540, end: 600, duration: 0, steps: 1 });
-      const { card, get, calls } = await mount({}, { list: () => [{ ...saved, active_window: active }] });
-      edits(get('brightness'), '75');
+    return at(first.start, async (setNow) => {
+      let active = first;
+      const saved = entry('timed', 'Timed', plain, { start: 540, end: 600, duration: 0, steps: 1 });
+      const { g, calls } = await mount({}, { list: () => [{ ...saved, active_window: active }] });
       active = next;
-      now = (next.start + next.end) / 2;
-      card._tickClock();
-      await tick();
-      assert(!noLive(get), 'Fresh cycle did not restore the cursor');
-      equal(get('brightness').value, '75');
-      equal(calls.map(({ type }) => type), ['light_ramps/list', 'light_ramps/list']);
-    } finally { Date.now = realNow; }
-  });
-
-  test('picker stub requires an explicit schedule and returns the registered editor', async () => {
-    customElements.define('light-ramps-card-editor', class extends HTMLElement {});
-    const type = customElements.get('light-ramps-card');
-    equal((await type.getConfigElement()).localName, 'light-ramps-card-editor');
-    const stub = type.getStubConfig();
-    equal(stub, { require_selection: true });
-    const { card, get, calls, status } = await mount(stub);
-    assert(hidden(get('settings')) && hidden(get('graph')) && status().includes('Choose a schedule'), 'Stub selected a schedule');
-    equal(calls, []);
-    card.setConfig({ ...stub, schedule: 'Entry B' });
-    await tick();
-    equal(get('entry').value, 'b');
-    assert(!hidden(get('graph')), 'Explicit target was ignored');
-    card.setConfig(stub);
-    assert(hidden(get('settings')) && status().includes('Choose a schedule'), 'Previously selected entry leaked into stub');
-    card.setConfig({});
-    assert(!hidden(get('settings')), 'Legacy unspecified config did not select a schedule');
-    equal(calls, [{ type: 'light_ramps/list' }]);
-  });
-
-  test('preview comes first, and collapse is accessible, local and independent of title/hide', async () => {
-    const { card, get, hass, calls } = await mount({ title: '<em>My lights</em>', collapsed: true });
-    const collapse = get('collapse');
-    equal(get('title').textContent, '<em>My lights</em>');
-    equal(get('title').childElementCount, 0);
-    assert(!card.shadowRoot.textContent.includes('Lighting schedule'), 'Kicker was not removed');
-    assert(get('heading').nextElementSibling === get('preview'), 'Preview does not follow title');
-    equal(collapse.getAttribute('aria-controls'), 'details');
-    equal(collapse.getAttribute('aria-expanded'), 'false');
-    equal(collapse.getAttribute('aria-label'), 'Show settings');
-    assert(!hidden(get('graph')) && hidden(get('entry')) && hidden(get('brightness')), 'Initial collapse not respected');
-    collapse.focus();
-    collapse.click();
-    assert(card.shadowRoot.activeElement === collapse && !hidden(get('entry')), 'Collapse stole focus or did not expand');
-    equal(collapse.getAttribute('aria-expanded'), 'true');
-    equal(get('enabled').getAttribute('role'), 'switch');
-    edits(get('brightness'), 83);
-    collapse.click();
-    collapse.click();
-    card.hass = { ...hass, locale: { language: 'fr' } };
-    card.setConfig({ title: '', collapsed: true, hide: ['preview'] });
-    assert(hidden(get('title')) && hidden(get('graph')) && !hidden(get('brightness')), 'Same initial option reset the local toggle or bypassed hide');
-    equal(collapse.getAttribute('aria-label'), 'Masquer les réglages');
-    equal(get('brightness').value, '83');
-    card.setConfig({ title: 'Test', collapsed: true, hide: ['title'] });
-    assert(hidden(get('title')) && !hidden(get('graph')), 'hide must override even a custom title');
-    collapse.click();
-    card.hass = { ...hass, states: { mock: 1 } };
-    assert(hidden(get('brightness')) && !hidden(get('graph')), 'HA update reset collapsed state');
-    equal(calls, [{ type: 'light_ramps/list' }]);
-  });
-
-  test('duration index maps every selectable minute value and saves dependent steps atomically', async () => {
-    let server = entry('a', 'Entry A', plain, { steps: 60 });
-    const { get, calls } = await mount({ entry_id: 'a' }, {
-      list: () => [server],
-      save: ({ settings }) => (server = { ...server, settings: { ...server.settings, ...settings } }),
+      setNow((next.start + next.end) / 2);
+      await timers.every(1000);
+      assert(!noLive(g), 'Fresh cycle did not restore the cursor');
+      equal(calls.length, 2);
     });
-    const durations = [...Array.from({ length: 16 }, (_, i) => i), ...Array.from({ length: 21 }, (_, i) => 20 + i * 5)];
-    for (const [index, duration] of [...durations.entries()].reverse()) {
-      edits(get('duration'), index);
-      equal(get('duration').getAttribute('aria-valuetext'), duration ? `${duration} min` : '0 min · direct');
-      equal(Number(get('steps').max), duration ? Math.min(60, 2 * duration) : 1);
-      equal(get('steps').value, get('steps').max);
-      equal(get('steps').disabled, duration === 0);
-    }
-    equal(calls, [{ type: 'light_ramps/list' }]);
-    get('save').click();
-    await tick();
-    equal(calls[1].settings, { duration: 0, steps: 1 });
-    equal(get('duration').value, '0');
-    edits(get('duration'), 16);
-    equal(get('steps').value, '1');
-    get('save').click();
-    await tick();
-    equal(calls[2].settings, { duration: 20 });
-    equal(get('duration').value, '16');
-  });
+  }));
 
-  test('legacy YAML steps are capped in the draft and no settings are written automatically', async () => {
-    const config = { defaults: { duration: 10, steps: 60 } };
-    const { card, get, calls, status } = await mount(config, {
-      list: () => [records[0], entry('b', 'Short', plain, { duration: 1, steps: 2 })],
-    });
-    equal(get('stepsValue').textContent, '20');
-    assert(!get('save').disabled && get('profile').getAttribute('d') && !status().includes('exceeds the limit'), 'Legacy defaults broke the preview');
-    equal(config.defaults.steps, 60);
-    edits(get('entry'), 'b', 'change');
-    equal(get('stepsValue').textContent, '20');
-    card.setConfig({ defaults: { steps: 3 } });
-    equal(get('stepsValue').textContent, '2');
-    card.setConfig({ defaults: { duration: 0, steps: 3 } });
-    assert(get('steps').disabled && !get('save').disabled && get('stepsValue').textContent === '1', 'Direct preset was not capped');
-    equal(calls.length, 1);
-  });
-
-  test('preview paints commanded RGB stops, reverse sunset, Kelvin approximation and theme intensity', async () => {
-    const { get } = await mount({ entry_id: 'a' }, { list: () => [entry('a', 'Color plan', full, {
-      duration: 60, steps: 3, brightness: 50, curve: 'gentle',
-      mode: 'rgb', start_rgb: [255, 0, 0], end_rgb: [0, 1, 255],
-    })] });
-    const stops = () => [...get('profilePaint').children];
-    const colors = () => stops().map((stop) => stop.getAttribute('stop-color'));
-    equal(colors(), ['#ff0000', '#ff0000', '#800080', '#800080', '#0001ff', '#0001ff', '#0001ff',
-      '#0001ff', '#800080', '#800080', '#ff0000', '#ff0000', '#ff0000']);
-    equal(stops()[4].getAttribute('stop-opacity'), stops()[7].getAttribute('stop-opacity'));
-    assert(get('profile').getAttribute('d').includes('V52.20'), 'First level not quantized to 14/255');
-    assert(+stops()[0].getAttribute('stop-opacity') < +stops()[4].getAttribute('stop-opacity'), 'Line did not brighten');
-    edits(get('steps'), 1);
-    equal(colors().slice(0, 2), ['#0001ff', '#0001ff']);
-    edits(get('steps'), 3);
-    edits(get('mode'), 'temperature', 'change');
-    const kelvins = [colors()[0], colors()[2], colors()[4]];
-    assert(kelvins.every((color) => /^#[0-9a-f]{6}$/.test(color)) && new Set(kelvins).size === 3, 'Kelvin was not approximated');
-    equal(colors().slice(8, 11), [kelvins[1], kelvins[1], kelvins[0]]);
-    edits(get('mode'), 'brightness', 'change');
-    assert(colors().every((color) => color === 'var(--lr-accent)'), 'Brightness-only preview ignored theme hue');
-    get('graph').closest('ha-card').style.setProperty('--primary-color', '#3412ac');
-    equal(getComputedStyle(stops()[0]).stopColor, 'rgb(52, 18, 172)');
+  test('the card only ever reads schedules', () => {
+    equal([...new Set(every)], ['light_ramps/list']);
   });
 
   (async () => {
@@ -846,3 +569,4 @@
     document.title = `Light Ramps card — ${passed}/${tests.length} passed`;
   })();
 </script>
+</html>

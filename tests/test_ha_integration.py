@@ -2,6 +2,7 @@
 
 import asyncio
 import socket
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -22,17 +23,23 @@ from homeassistant.core import HassJob, HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 
 from custom_components import light_ramps
+from custom_components.light_ramps import source
 
 
-@pytest_asyncio.fixture
-async def hass(tmp_path):
+@pytest.fixture(autouse=True)
+def fast_debounce(monkeypatch):
+    monkeypatch.setattr(source, "_DEBOUNCE_SECONDS", 0.02)
+
+
+@asynccontextmanager
+async def _running_hass(path, extra=None):
+    """Run a real HA Core on a config directory, which may be reused to restart."""
     component = Path(light_ramps.__file__).parent
-    custom_components = tmp_path / "custom_components"
-    custom_components.mkdir()
-    (custom_components / light_ramps.DOMAIN).symlink_to(
-        component, target_is_directory=True
-    )
-    instance = HomeAssistant(str(tmp_path))
+    custom_components = path / "custom_components"
+    custom_components.mkdir(exist_ok=True)
+    if not (link := custom_components / light_ramps.DOMAIN).exists():
+        link.symlink_to(component, target_is_directory=True)
+    instance = HomeAssistant(str(path))
     loader.async_setup(instance)
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
@@ -45,6 +52,7 @@ async def hass(tmp_path):
                     "frontend": {},
                     "http": {"server_host": "127.0.0.1", "server_port": port},
                     "websocket_api": {},
+                    **(extra or {}),
                 },
                 instance,
             )
@@ -57,6 +65,12 @@ async def hass(tmp_path):
         yield instance
     finally:
         await instance.async_stop(force=True)
+
+
+@pytest_asyncio.fixture
+async def hass(tmp_path):
+    async with _running_hass(tmp_path) as instance:
+        yield instance
 
 
 def _light(hass, entity_id, minimum=2000, maximum=6500, *, state="off", modes=None):
@@ -92,11 +106,49 @@ async def _auth(hass, client, group):
     return ws
 
 
-async def _command(ws, command_id, command, **kwargs):
-    await ws.send_json({"id": command_id, "type": f"light_ramps/{command}", **kwargs})
-    result = await ws.receive_json(timeout=3)
-    assert result["id"] == command_id
+async def _send(ws, command_type, **kwargs):
+    ws.command_id = getattr(ws, "command_id", 0) + 1
+    await ws.send_json({"id": ws.command_id, "type": command_type, **kwargs})
+    result = await ws.receive_json(timeout=10)
+    assert result["id"] == ws.command_id
     return result
+
+
+async def _command(ws, command, **kwargs):
+    return await _send(ws, f"light_ramps/{command}", **kwargs)
+
+
+async def _records(ws):
+    result = await _command(ws, "list")
+    return {record["entry_id"]: record for record in result["result"]}
+
+
+def _card(entry, **settings):
+    return {
+        "type": "custom:light-ramps-card",
+        "entry_id": entry.entry_id,
+        "settings": settings,
+    }
+
+
+async def _save_cards(ws, *cards, url_path=None):
+    """Save a dashboard as the frontend does, then wait for the scheduler."""
+    saved = await _send(
+        ws,
+        "lovelace/config/save",
+        url_path=url_path,
+        config={"views": [{"cards": list(cards)}]},
+    )
+    assert saved["success"], saved
+    return await _records(ws)
+
+
+@asynccontextmanager
+async def _admin(hass):
+    async with ClientSession(base_url=f"http://127.0.0.1:{hass.http.server_port}") as client:
+        ws = await _auth(hass, client, GROUP_ID_ADMIN)
+        yield ws
+        await ws.close()
 
 
 @pytest.mark.asyncio
@@ -142,14 +194,12 @@ async def test_real_config_flow_websocket_and_static_asset(hass, monkeypatch):
         admin = await _auth(hass, client, GROUP_ID_ADMIN)
         non_admin = await _auth(hass, client, GROUP_ID_USER)
         args = {"entry_id": entry.entry_id}
-        denied = await _command(non_admin, 1, "list")
-        assert denied["error"]["code"] == "unauthorized"
-        denied = await _command(
-            non_admin, 2, "save", **args, settings={"enabled": True}
-        )
-        assert denied["error"]["code"] == "unauthorized"
-        result = await _command(admin, 1, "list")
-        records = {record["entry_id"]: record for record in result["result"]}
+        for command, extra in (("list", {}), ("validate", {**args, "settings": {}})):
+            denied = await _command(non_admin, command, **extra)
+            assert denied["error"]["code"] == "unauthorized"
+        removed = await _command(admin, "save", **args, settings={"enabled": True})
+        assert removed["error"]["code"] == "unknown_command"
+        records = await _records(admin)
         assert len(records) == 2
         defaults = light_ramps.Settings().to_dict()
         for wire, internal in {"start": "start_minute", "end": "end_minute", "duration": "duration_minutes"}.items():
@@ -165,54 +215,58 @@ async def test_real_config_flow_websocket_and_static_asset(hass, monkeypatch):
                 "min_kelvin": 2400,
                 "max_kelvin": 5800,
             },
+            "source": {"state": "none", "code": None, "message": None, "dashboards": []},
         }
+
+        async def validate(target, **settings):
+            result = await _command(admin, "validate", entry_id=target, settings=settings)
+            return result["result"]
+
         rgb = {
             "enabled": True,
             "mode": "rgb",
             "start_rgb": [0, 0, 0],
             "end_rgb": [1, 2, 3],
         }
-        denied = await _command(
-            admin, 2, "save", entry_id=other["result"].entry_id, settings=rgb
-        )
-        assert denied["error"]["code"] == "unsupported_mode"
-        hass.states.async_set("light.second", "unavailable")
-        denied = await _command(admin, 3, "save", **args, settings=rgb)
-        assert denied["error"]["code"] == "capabilities_unavailable"
-        _light(hass, "light.second", 2400, 5800)
-        temperature = {
-            "enabled": False,
-            "mode": "temperature",
-            "start_kelvin": 2399,
-            "end_kelvin": 5800,
+        white = other["result"].entry_id
+        assert (await validate(white, **rgb))["code"] == "unsupported_mode"
+        assert (await validate("missing"))["code"] == "not_found"
+        assert (await validate(entry.entry_id, steps=True))["code"] == "invalid_settings"
+        assert (await validate(entry.entry_id, start_minute=1))["code"] == "invalid_settings"
+        temperature = {"mode": "temperature", "start_kelvin": 2399, "end_kelvin": 5800}
+        assert (await validate(entry.entry_id, **temperature))["code"] == "invalid_settings"
+        assert await validate(entry.entry_id, **rgb) == {
+            "valid": True, "code": None, "message": None,
         }
-        denied = await _command(admin, 4, "save", **args, settings=temperature)
-        assert denied["error"]["code"] == "invalid_settings"
-        denied = await _command(admin, 5, "save", **args, settings={"steps": True})
-        assert denied["error"]["code"] == "invalid_settings"
         assert entry.data["settings"] == light_ramps.Settings().to_dict()
-        saved = await _command(
-            admin,
-            6,
-            "save",
-            **args,
-            settings={**temperature, "enabled": True, "start_kelvin": 2400,
-                      "start": 545, "end": 1065, "duration": 50},
+        assert not entry.runtime_data.settings.enabled
+
+        wanted = {**temperature, "enabled": True, "start_kelvin": 2400,
+                  "start": "09:05", "end": 1065, "duration": 50}
+        denied = await _send(
+            non_admin, "lovelace/config/save",
+            config={"views": [{"cards": [_card(entry, **wanted)]}]},
         )
-        assert saved["success"]
-        assert saved["result"]["active_window"]["start"] < saved["result"]["active_window"]["end"]
-        settings = saved["result"]["settings"]
+        assert denied["error"]["code"] == "unauthorized"
+        assert (await _records(admin))[entry.entry_id]["source"]["state"] == "none"
+        assert not entry.runtime_data.settings.enabled
+
+        record = (await _save_cards(admin, _card(entry, **wanted)))[entry.entry_id]
+        assert record["source"] == {
+            "state": "applied", "code": None, "message": None, "dashboards": [None],
+        }
+        assert record["active_window"]["start"] < record["active_window"]["end"]
+        settings = record["settings"]
         assert settings["enabled"] and settings["start_kelvin"] == 2400
         assert (settings["start"], settings["end"], settings["duration"]) == (545, 1065, 50)
         stored = entry.data["settings"]
         assert entry.runtime_data.settings.to_dict() == stored
         assert (stored["start_minute"], stored["end_minute"], stored["duration_minutes"]) == (545, 1065, 50)
-        reread = await _command(admin, 7, "list")
-        assert saved["result"] in reread["result"]
+
         hass.states.async_set("light.second", "unavailable")
-        disabled = await _command(admin, 8, "save", **args, settings={"enabled": False})
-        assert disabled["success"] and not disabled["result"]["settings"]["enabled"]
-        assert disabled["result"]["active_window"] is None
+        record = (await _save_cards(admin, _card(entry, **{**wanted, "enabled": False})))[entry.entry_id]
+        assert record["source"]["state"] == "applied"
+        assert not record["settings"]["enabled"] and record["active_window"] is None
         await non_admin.close()
         await admin.close()
 
@@ -241,24 +295,24 @@ async def test_duration_only_save_clamps_steps_and_runs_short_ramp(hass, monkeyp
     hass.services.async_register("light", "turn_off", record)
     _light(hass, "light.lamp")
     entry = (await _flow(hass, "light.lamp", "Short ramp"))["result"]
-    async with ClientSession(base_url=f"http://127.0.0.1:{hass.http.server_port}") as client:
-        admin = await _auth(hass, client, GROUP_ID_ADMIN)
+    async with _admin(hass) as admin:
 
-        async def save(command_id, **changes):
-            return await _command(admin, command_id, "save", entry_id=entry.entry_id, settings=changes)
+        async def save(**settings):
+            return (await _save_cards(admin, _card(entry, **settings)))[entry.entry_id]
 
-        assert (await save(1, duration=25, steps=50))["success"]
+        assert (await save(duration=25, steps=50))["source"]["state"] == "applied"
         stored = entry.data["settings"]
-        for index, changes in enumerate(({"duration": 16}, {"duration": 1, "steps": 3}), 2):
-            assert (await save(index, **changes))["error"]["code"] == "invalid_settings"
+        for changes in ({"duration": 16}, {"duration": 1, "steps": 3}, {"duration": 10, "steps": 21}):
+            record = await save(**changes)
+            assert record["source"]["state"] == "invalid"
+            assert record["source"]["code"] == "invalid_settings"
             assert entry.data["settings"] == stored
             assert entry.runtime_data.settings.to_dict() == stored
-        shrunk = await save(4, duration=1)
-        assert shrunk["result"]["settings"]["steps"] == 2
+        # An omitted count is lowered to what the duration allows.
+        assert (await save(duration=1))["settings"]["steps"] == 2
         assert entry.data["settings"]["steps"] == entry.runtime_data.settings.steps == 2
-        saved = await save(5, end=542, enabled=True)
-        assert saved["success"]
-        window = saved["result"]["active_window"]
+        record = await save(duration=1, end=542, enabled=True)
+        window = record["active_window"]
         assert [offset for _, offset in window["steps"]] == [0, 60, 90, 120]
         assert not calls
         for instant_ms, _ in window["steps"]:
@@ -275,9 +329,7 @@ async def test_duration_only_save_clamps_steps_and_runs_short_ramp(hass, monkeyp
                 (90, "turn_on", 51), (120, "turn_off", None),
             )
         ]
-        assert (await save(6, duration=0))["result"]["settings"]["steps"] == 1
-        assert (await save(7, duration=1))["result"]["settings"]["steps"] == 1
-        await admin.close()
+        assert (await save(duration=0))["settings"]["steps"] == 1
 
 
 @pytest.mark.asyncio
@@ -291,24 +343,23 @@ async def test_legacy_steps_normalize_at_setup_list_conflict_and_save(hass, monk
     hass.config_entries.async_update_entry(legacy, data={**legacy.data, "settings": old_settings})
     assert await hass.config_entries.async_setup(legacy.entry_id)
     assert legacy.runtime_data.settings.steps == 20
-    async with ClientSession(base_url=f"http://127.0.0.1:{hass.http.server_port}") as client:
-        admin = await _auth(hass, client, GROUP_ID_ADMIN)
-        listed = await _command(admin, 1, "list")
-        records = {record["entry_id"]: record for record in listed["result"]}
+    async with _admin(hass) as admin:
+        records = await _records(admin)
         assert records[legacy.entry_id]["settings"]["steps"] == 20
-        assert legacy.data["settings"] == old_settings  # No rewrite until a successful save.
-        conflict = await _command(admin, 2, "save", entry_id=alternate.entry_id, settings={"enabled": True})
-        assert conflict["error"]["code"] == "schedule_conflict"
-        args = {"entry_id": legacy.entry_id}
-        invalid = await _command(admin, 3, "save", **args, settings={"steps": 60})
-        assert invalid["error"]["code"] == "invalid_settings"
+        assert legacy.data["settings"] == old_settings  # No rewrite until a change.
+        records = await _save_cards(admin, _card(alternate, enabled=True))
+        assert records[alternate.entry_id]["source"]["code"] == "schedule_conflict"
+        same = {"duration": 10, "enabled": True, "steps": 20}
+        records = await _save_cards(admin, _card(legacy, **same))
+        assert records[legacy.entry_id]["source"]["state"] == "applied"
         assert legacy.data["settings"] == old_settings
-        saved = await _command(admin, 4, "save", **args, settings={"brightness": 55})
-        assert saved["result"]["settings"]["steps"] == 20
+        records = await _save_cards(admin, _card(legacy, **{**same, "steps": 60}))
+        assert records[legacy.entry_id]["source"]["code"] == "invalid_settings"
+        assert legacy.data["settings"] == old_settings
+        records = await _save_cards(admin, _card(legacy, **same, brightness=55))
         assert legacy.data["settings"] == {**old_settings, "steps": 20, "brightness": 55}
         assert await hass.config_entries.async_reload(legacy.entry_id)
         assert legacy.runtime_data.settings.to_dict() == legacy.data["settings"]
-        await admin.close()
 
 
 @pytest.mark.asyncio
@@ -332,43 +383,47 @@ async def test_named_schedules_conflicts_and_active_windows(hass, monkeypatch):
     assert second.unique_id == "light.lamp:morning: show"
     assert second.data["settings"]["enabled"] is False
 
-    async with ClientSession(base_url=f"http://127.0.0.1:{hass.http.server_port}") as client:
-        admin = await _auth(hass, client, GROUP_ID_ADMIN)
-        async def save(command_id, entry, **changes):
-            return await _command(admin, command_id, "save", entry_id=entry.entry_id, settings=changes)
+    async with _admin(hass) as admin:
+        cards = {}
+
+        async def save(entry, **settings):
+            cards[entry.entry_id] = _card(entry, **settings)
+            return (await _save_cards(admin, *cards.values()))[entry.entry_id]
 
         overnight = {"start": 23 * 60, "end": 60, "duration": 0, "enabled": True}
-        saved = await save(1, legacy, **overnight)
-        assert saved["success"]
+        record = await save(legacy, **overnight)
         expected = {
             "start": int(datetime(2026, 2, 1, 22, tzinfo=UTC).timestamp() * 1000),
             "end": int(datetime(2026, 2, 2, 0, tzinfo=UTC).timestamp() * 1000),
         }
         expected["steps"] = [[expected["start"], 0], [expected["end"], 7200]]
-        assert saved["result"]["active_window"] == expected
-        for index, (entry, start) in enumerate(((second, 45), (second, 60), (grouped, 0)), 2):
-            result = await save(index, entry, start=start, end=120, duration=0, enabled=True)
-            assert result["error"]["code"] == "schedule_conflict"
-            assert '"Night shift"' in result["error"]["message"]
+        assert record["active_window"] == expected
+        for entry, start in ((second, 45), (second, 60), (grouped, 0)):
+            record = await save(entry, start=start, end=120, duration=0, enabled=True)
+            assert record["source"]["state"] == "invalid"
+            assert record["source"]["code"] == "schedule_conflict"
+            assert '"Night shift"' in record["source"]["message"]
             assert entry.data["settings"]["enabled"] is False
-        assert (await save(5, grouped, **{**overnight, "enabled": False}))["success"]
-        assert (await save(6, unrelated, **overnight))["success"]
-        assert (await save(7, second, start=61, end=120, duration=0, enabled=True))["success"]
-        assert (await save(8, legacy, end=61))["error"]["code"] == "schedule_conflict"
-        assert (await save(9, legacy, end="60"))["error"]["code"] == "invalid_settings"
+            del cards[entry.entry_id]
+        assert (await save(grouped, **{**overnight, "enabled": False}))["source"]["state"] == "applied"
+        assert (await save(unrelated, **overnight))["source"]["state"] == "applied"
+        record = await save(second, start=61, end=120, duration=0, enabled=True)
+        assert record["source"]["state"] == "applied"
+        record = await save(legacy, **{**overnight, "end": 61})
+        assert record["source"]["code"] == "schedule_conflict"
+        record = await save(legacy, **{**overnight, "end": "60"})
+        assert record["source"]["code"] == "invalid_settings"
         assert legacy.unique_id == "light.lamp"
         assert legacy.data["settings"]["end_minute"] == 60
         assert legacy.runtime_data.settings.end_minute == 60
 
         clock.now = datetime(2026, 2, 2, 1, tzinfo=zone)  # Exact final-off deadline.
-        reread = await _command(admin, 10, "list")
-        records = {record["entry_id"]: record for record in reread["result"]}
+        records = await _records(admin)
         window = records[legacy.entry_id]["active_window"]
         assert window["start"] == expected["start"] + 86_400_000
         assert window["end"] == expected["end"] + 86_400_000
         assert window["steps"] == [[window["start"], 0], [window["end"], 7200]]
         assert records[grouped.entry_id]["active_window"] is None
-        await admin.close()
 
 
 @pytest.mark.asyncio
@@ -391,14 +446,10 @@ async def test_active_window_steps_match_spring_forward_scheduler(hass, monkeypa
     def epoch_ms(hour, minute=0, second=0):
         return int(datetime(2026, 3, 29, hour, minute, second, tzinfo=UTC).timestamp() * 1000)
 
-    async with ClientSession(base_url=f"http://127.0.0.1:{hass.http.server_port}") as client:
-        admin = await _auth(hass, client, GROUP_ID_ADMIN)
-        saved = await _command(
-            admin, 1, "save", entry_id=entry.entry_id,
-            settings={"start": 60, "end": 240, "duration": 90, "steps": 5, "enabled": True},
-        )
-        assert saved["success"]
-        window = saved["result"]["active_window"]
+    async with _admin(hass) as admin:
+        card = _card(entry, start=60, end=240, duration=90, steps=5, enabled=True)
+        saved = (await _save_cards(admin, card))[entry.entry_id]
+        window = saved["active_window"]
         assert window == {
             "start": epoch_ms(0),
             "end": epoch_ms(2),
@@ -417,12 +468,12 @@ async def test_active_window_steps_match_spring_forward_scheduler(hass, monkeypa
         assert max(offset for instant, offset in window["steps"] if instant <= now_ms) == 2700
         assert min(instant for instant, _ in window["steps"] if instant > now_ms) == epoch_ms(1)
         assert scheduled == [datetime(2026, 3, 29, 1, tzinfo=UTC)]
-        assert (await _command(admin, 2, "list"))["result"] == [saved["result"]]
+        assert await _records(admin) == {entry.entry_id: saved}
 
         await hass.config_entries.async_set_disabled_by(entry.entry_id, ConfigEntryDisabler.USER)
-        disabled = (await _command(admin, 3, "list"))["result"][0]
-        assert disabled == {**saved["result"], "active_window": None}
-        await admin.close()
+        disabled = (await _records(admin))[entry.entry_id]
+        assert disabled["settings"] == saved["settings"]
+        assert disabled["active_window"] is None
 
 
 @pytest.mark.asyncio
