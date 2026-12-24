@@ -13,6 +13,7 @@ from homeassistant.helpers import selector
 
 from . import CONF_SETTINGS, DOMAIN
 from .planner import Settings
+from .source import target_problem
 
 _SCHEMA = vol.Schema(
     {
@@ -63,6 +64,47 @@ class LightRampsConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     data={ATTR_ENTITY_ID: target, CONF_SETTINGS: Settings().to_dict()},
                 )
         return self.async_show_form(step_id="user", data_schema=_SCHEMA, errors=errors)
+
+    async def async_step_reconfigure(
+        self, user_input: dict[str, Any] | None = None
+    ) -> config_entries.ConfigFlowResult:
+        """Rename a schedule or move it to another light; keep its settings."""
+        entry = self._get_reconfigure_entry()
+        errors: dict[str, str] = {}
+        if user_input is not None:
+            name = user_input[CONF_NAME].strip()
+            target = user_input[ATTR_ENTITY_ID]
+            normalized = _normalized_name(name)
+            if not name or len(name) > 100:
+                errors[CONF_NAME] = "invalid_name"
+            # An unchanged target may be temporarily missing; renaming must work.
+            if target != entry.data[ATTR_ENTITY_ID] and not self._target_exists(target):
+                errors[ATTR_ENTITY_ID] = "invalid_light"
+            if not errors and any(
+                other.entry_id != entry.entry_id
+                and other.data.get(ATTR_ENTITY_ID) == target
+                and _normalized_name(other.title) == normalized
+                for other in self._async_current_entries()
+            ):
+                errors["base"] = "already_configured"
+            if not errors and (problem := target_problem(self.hass, entry, target)):
+                errors["base"] = problem.code
+            if not errors:
+                return self.async_update_and_abort(
+                    entry,
+                    title=name,
+                    unique_id=f"{target}:{normalized}",
+                    data_updates={ATTR_ENTITY_ID: target},
+                )
+        return self.async_show_form(
+            step_id="reconfigure",
+            data_schema=self.add_suggested_values_to_schema(
+                _SCHEMA,
+                user_input
+                or {CONF_NAME: entry.title, ATTR_ENTITY_ID: entry.data[ATTR_ENTITY_ID]},
+            ),
+            errors=errors,
+        )
 
     def _target_exists(self, target: str) -> bool:
         try:

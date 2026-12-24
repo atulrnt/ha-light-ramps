@@ -12,6 +12,7 @@ import logging
 import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from types import SimpleNamespace
 from typing import Any
 
 from homeassistant.components.lovelace.const import DOMAIN as LOVELACE_DOMAIN
@@ -155,6 +156,25 @@ def _overlap(
             f'This window overlaps "{second.title}" and the lights of a group are '
             "unknown while it is unavailable. Save again once it is available.",
         )
+    return None
+
+
+@callback
+def target_problem(
+    hass: HomeAssistant, entry: ConfigEntry, target: str
+) -> Problem | None:
+    """Check that an entry's applied settings can move to another target."""
+    if (settings := _applied(entry)) is None or target == entry.data[ATTR_ENTITY_ID]:
+        return None
+    moved = SimpleNamespace(data={ATTR_ENTITY_ID: target}, title=entry.title)
+    # A disabled schedule commands nothing; the runtime checks colors anyway.
+    if settings.enabled and (problem := _color_problem(hass, moved, None, settings)):
+        return problem
+    for other in hass.config_entries.async_entries(DOMAIN):
+        if other is not entry and (
+            problem := _overlap(hass, moved, settings, other, _applied(other))
+        ):
+            return problem
     return None
 
 

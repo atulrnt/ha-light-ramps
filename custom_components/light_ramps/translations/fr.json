@@ -8,15 +8,29 @@
           "name": "Nom de la programmation",
           "entity_id": "Lampe ou groupe de lampes"
         }
+      },
+      "reconfigure": {
+        "title": "Modifier la programmation",
+        "description": "Changez le nom ou la lampe. Les réglages du planning sont conservés. L’ancienne lampe ne reçoit plus aucune commande : éteignez-la vous-même si elle est allumée. Les cartes qui désignent ce planning par son nom (`schedule:`) doivent être mises à jour après un renommage.",
+        "data": {
+          "name": "Nom de la programmation",
+          "entity_id": "Lampe ou groupe de lampes"
+        }
       }
     },
     "error": {
       "invalid_name": "Saisissez un nom de programmation de 100 caractères au maximum.",
-      "invalid_light": "Choisissez une lampe ou un groupe de lampes existant."
+      "invalid_light": "Choisissez une lampe ou un groupe de lampes existant.",
+      "already_configured": "Une programmation portant ce nom existe déjà pour cette lampe ou ce groupe de lampes.",
+      "schedule_conflict": "Sa plage horaire chevauche ou touche un autre planning activé sur cette lampe.",
+      "members_unavailable": "Un groupe de lampes est indisponible : le chevauchement ne peut pas être vérifié. Réessayez quand il revient.",
+      "unsupported_mode": "Cette lampe ne prend pas en charge le mode couleur du planning.",
+      "invalid_settings": "Cette lampe ne prend pas en charge la plage de température du planning."
     },
     "abort": {
       "already_configured": "Une programmation portant ce nom existe déjà pour cette lampe ou ce groupe de lampes.",
-      "already_in_progress": "Une programmation portant ce nom est déjà en cours de configuration pour cette lampe ou ce groupe de lampes."
+      "already_in_progress": "Une programmation portant ce nom est déjà en cours de configuration pour cette lampe ou ce groupe de lampes.",
+      "reconfigure_successful": "La programmation a été mise à jour."
     }
   }
 }

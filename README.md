@@ -8,9 +8,6 @@
 
 It works with any dimmable Home Assistant light or light group, and keeps running when the dashboard is closed.
 
-> [!NOTE]
-> This page describes the `main` branch. The `v0.1.0` release has an older card; these changes are not in a release yet.
-
 ## Quick start
 
 1. **Download.** In HACS, add `https://github.com/atulrnt/ha-light-ramps` as a custom repository of type **Integration**, download it, then restart Home Assistant.
@@ -20,6 +17,8 @@ It works with any dimmable Home Assistant light or light group, and keeps runnin
 
 > [!IMPORTANT]
 > Turn off any automation or other schedule that controls the same lights, or they will fight each other.
+
+To rename a schedule or move it to another light, open **Settings → Devices & services → Light Ramps**, then **⋮ → Reconfigure** on the schedule.
 
 ## Set up your day
 

@@ -286,8 +286,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: LightRampsEntry) -> bool
 
 
 async def _async_entry_updated(hass: HomeAssistant, entry: LightRampsEntry) -> None:
-    """A renamed entry may now be named by a different card."""
-    hass.data[DOMAIN].request()
+    """Restart on a new target; a renamed entry may be named by another card."""
+    if entry.data[ATTR_ENTITY_ID] != entry.runtime_data.target:
+        hass.config_entries.async_schedule_reload(entry.entry_id)
+    else:
+        hass.data[DOMAIN].request()
 
 
 async def async_remove_entry(hass: HomeAssistant, entry: LightRampsEntry) -> None:

@@ -8,15 +8,29 @@
           "name": "Schedule name",
           "entity_id": "Light or light group"
         }
+      },
+      "reconfigure": {
+        "title": "Edit the schedule",
+        "description": "Change the name or the light. Schedule settings are kept. The previous light receives no further command, so turn it off yourself if it is on. Cards that select this schedule by name (`schedule:`) must be updated after a rename.",
+        "data": {
+          "name": "Schedule name",
+          "entity_id": "Light or light group"
+        }
       }
     },
     "error": {
       "invalid_name": "Enter a schedule name of up to 100 characters.",
-      "invalid_light": "Choose an existing light or light group."
+      "invalid_light": "Choose an existing light or light group.",
+      "already_configured": "A schedule with this name already exists for this light or light group.",
+      "schedule_conflict": "Its time window overlaps or touches another enabled schedule on this light.",
+      "members_unavailable": "A light group is unavailable, so the overlap cannot be checked. Try again once it is back.",
+      "unsupported_mode": "This light does not support the schedule's color mode.",
+      "invalid_settings": "This light does not support the schedule's color temperature range."
     },
     "abort": {
       "already_configured": "A schedule with this name already exists for this light or light group.",
-      "already_in_progress": "A schedule with this name is already being configured for this light or light group."
+      "already_in_progress": "A schedule with this name is already being configured for this light or light group.",
+      "reconfigure_successful": "The schedule was updated."
     }
   }
 }
