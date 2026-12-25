@@ -26,6 +26,7 @@ from homeassistant.const import (
     STATE_UNKNOWN,
 )
 from homeassistant.core import Event, HomeAssistant, callback
+from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.event import async_track_point_in_utc_time
 from homeassistant.helpers.typing import ConfigType
 from homeassistant.setup import async_when_setup
@@ -42,6 +43,7 @@ EDITOR_URL = "/light_ramps/light-ramps-editor.js"
 _MAX_LATENESS_SECONDS = 2
 _SERVICE_TIMEOUT_SECONDS = 5
 _LOGGER = logging.getLogger(__name__)
+CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 
 
 @dataclass(frozen=True)

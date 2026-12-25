@@ -1,10 +1,16 @@
 # Light Ramps
 
+[![HACS](https://github.com/atulrnt/ha-light-ramps/actions/workflows/hacs.yml/badge.svg)](https://github.com/atulrnt/ha-light-ramps/actions/workflows/hacs.yml) [![Hassfest](https://github.com/atulrnt/ha-light-ramps/actions/workflows/hassfest.yml/badge.svg)](https://github.com/atulrnt/ha-light-ramps/actions/workflows/hassfest.yml)
+
 **A sunrise and sunset for your Home Assistant lights.** Pick a start time, an end time and a target brightness. Light Ramps fades your lights up, holds them, then fades them back down every day.
 
 ![The Light Ramps card: a ramp up from 09:00, a 66% plateau and a ramp down to 18:00, with a dot at the current time](docs/images/card.png)
 
 *The card shows the day's plan in its real colors. The dot is where the schedule is now.*
+
+![Animation: changing brightness, times, ramp duration and curve in the card editor while the card preview updates](docs/images/demo.gif)
+
+*Change your day in seconds (recorded with simulated data).*
 
 It works with any dimmable Home Assistant light or light group, and keeps running when the dashboard is closed.
 
