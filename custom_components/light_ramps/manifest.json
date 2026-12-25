@@ -1,6 +1,9 @@
 {
   "domain": "light_ramps",
   "name": "Light Ramps",
+  "categories": [
+    "lighting"
+  ],
   "codeowners": [
     "@atulrnt"
   ],
