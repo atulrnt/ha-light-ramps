@@ -1,0 +1,61 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  backend:
+    name: backend (${{ matrix.ha }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        ha: [minimum, current]
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+
+      # A virtual environment, because Home Assistant installs component requirements at runtime.
+      - name: Install Home Assistant
+        run: |
+          python -m venv .venv
+          .venv/bin/pip install -r tests/requirements-${{ matrix.ha }}.txt
+
+      - name: Run backend tests
+        run: |
+          source .venv/bin/activate
+          python -m pytest -v -o asyncio_default_fixture_loop_scope=function
+
+  frontend:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+
+      - name: Check JavaScript syntax
+        run: |
+          node --check custom_components/light_ramps/www/light-ramps-card.js
+          node --check custom_components/light_ramps/www/light-ramps-editor.js
+
+      - name: Install Chromium
+        run: |
+          python -m pip install -r tests/frontend/requirements.txt
+          python -m playwright install --with-deps chromium-headless-shell
+
+      - name: Run browser tests
+        run: python tests/frontend/run.py
