@@ -30,7 +30,20 @@ node --check custom_components/light_ramps/www/light-ramps-card.js
 node --check custom_components/light_ramps/www/light-ramps-editor.js
 ```
 
-Open `tests/frontend/light-ramps-card.html` and
+Run the card and editor tests in headless Chromium:
+
+```sh
+uv run --no-project --with-requirements tests/frontend/requirements.txt \
+  playwright install chromium-headless-shell
+uv run --no-project --with-requirements tests/frontend/requirements.txt \
+  python tests/frontend/run.py
+```
+
+You can also open `tests/frontend/light-ramps-card.html` and
 `tests/frontend/light-ramps-editor.html` directly in Chromium with the tab in
 the foreground. The fixtures inject a synthetic `hass` object and do not
 contact any Home Assistant instance.
+
+CI runs the backend tests on the minimum version from `hacs.json` and on the
+version pinned in `tests/requirements-current.txt`. Bump that file and the
+command above when moving to a new Home Assistant release.
