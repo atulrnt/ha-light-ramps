@@ -1,6 +1,6 @@
 # Light Ramps
 
-[![HACS](https://github.com/atulrnt/ha-light-ramps/actions/workflows/hacs.yml/badge.svg)](https://github.com/atulrnt/ha-light-ramps/actions/workflows/hacs.yml) [![Hassfest](https://github.com/atulrnt/ha-light-ramps/actions/workflows/hassfest.yml/badge.svg)](https://github.com/atulrnt/ha-light-ramps/actions/workflows/hassfest.yml)
+[![CI](https://github.com/atulrnt/ha-light-ramps/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/atulrnt/ha-light-ramps/actions/workflows/ci.yml) [![HACS](https://github.com/atulrnt/ha-light-ramps/actions/workflows/hacs.yml/badge.svg)](https://github.com/atulrnt/ha-light-ramps/actions/workflows/hacs.yml) [![Hassfest](https://github.com/atulrnt/ha-light-ramps/actions/workflows/hassfest.yml/badge.svg)](https://github.com/atulrnt/ha-light-ramps/actions/workflows/hassfest.yml)
 
 **A sunrise and sunset for your Home Assistant lights.** Pick a start time, an end time and a target brightness. Light Ramps fades your lights up, holds them, then fades them back down every day.
 
@@ -16,15 +16,19 @@ It works with any dimmable Home Assistant light or light group, and keeps runnin
 
 ## Quick start
 
+Requires Home Assistant 2026.12.0 or later.
+
 1. **Download.** In HACS, add `https://github.com/atulrnt/ha-light-ramps` as a custom repository of type **Integration**, download it, then restart Home Assistant.
 2. **Create a schedule.** Go to **Settings → Devices & services → Add integration → Light Ramps**, pick a light and give the schedule a name.
 3. **Add the card.** Refresh your browser, edit a dashboard, select **Add card → Light Ramps** and choose your schedule.
-4. **Set and save.** Adjust the schedule, turn on **Enabled**, then press Home Assistant's **Save** button (administrator account).
+4. **Set and save.** Adjust the schedule, turn on **Enabled**, then press Home Assistant's **Save** button.
+
+Both the card and its editor need an administrator account; other users see a message instead of the schedule.
 
 > [!IMPORTANT]
 > Turn off any automation or other schedule that controls the same lights, or they will fight each other.
 
-To rename a schedule or move it to another light, open **Settings → Devices & services → Light Ramps**, then **⋮ → Reconfigure** on the schedule.
+To rename a schedule or move it to another light, open **Settings → Devices & services → Light Ramps**, then **⋮ → Reconfigure** on the schedule. Its settings are kept. The previous light is not turned off for you, and cards that select the schedule by name (`schedule:`) must be updated after a rename.
 
 ## Set up your day
 
@@ -35,7 +39,7 @@ Everything is edited in the card's configuration, with a live preview next to it
 | Setting | What it does |
 | --- | --- |
 | **Start lighting / Lights fully off** | When the day begins and ends, in Home Assistant's local time. It can cross midnight. |
-| **Ramp duration** | How long the fade up takes, and the fade down. Up to 2 hours; 0 switches directly. |
+| **Ramp duration** | How long the fade up takes, and the fade down. Up to 2 hours; 0 switches directly. Both fades must fit between the start and end times. |
 | **Steps per ramp** | How many changes make up a fade, up to 60 and at least 30 seconds apart in the daily plan. |
 | **Brightness curve** | Linear, S-curve, gentle start or quick start. |
 | **Target brightness** | The level held between the two fades. |
@@ -46,7 +50,7 @@ After a restart or an edit, only future steps run; missed commands are not repla
 
 ## Configure schedules and cards
 
-Add the **Light Ramps** integration again for each additional schedule. Give the schedules distinct names if you want to target them by name. Use `entry_id` to pin an exact Home Assistant config entry instead, or omit both to show the schedule selector when multiple schedules exist.
+Add the **Light Ramps** integration again for each additional schedule. Give the schedules distinct names if you want to target them by name. The card editor pins the schedule you choose by `entry_id`, its exact Home Assistant config entry; in YAML you can use `schedule` with its name instead.
 
 Leave a gap between enabled schedules that control the same light. Light Ramps does not apply settings whose window overlaps or touches another enabled schedule for shared targets or known group members. That check uses the members visible to Home Assistant at the time: it cannot detect hidden membership or later changes. Review your schedules if group membership changes. The dot shows the position of the applied schedule, not the brightness physically reported by the lamp.
 
@@ -89,7 +93,7 @@ hide:
   - times
 ```
 
-`settings` accepts `start`, `end` (quoted `HH:MM` or integer minutes after midnight), `duration`, `steps`, `brightness`, `curve` (`linear`, `smooth`, `gentle`, `quick`), `enabled`, `mode` (`brightness`, `temperature`, `rgb`), `start_kelvin`, `end_kelvin`, `start_rgb` and `end_rgb` (RGB arrays such as `[255, 160, 80]`). Omitted fields take the scheduler defaults (09:00–17:00, 60 minutes, 6 steps, 40 %, linear, brightness only, **disabled**), not the values currently applied. Set Kelvin endpoints only within the selected light's advertised range; groups use the range shared by all members.
+`settings` accepts `start`, `end` (quoted `HH:MM` or integer minutes after midnight), `duration`, `steps`, `brightness`, `curve` (`linear`, `smooth`, `gentle`, `quick`), `enabled`, `mode` (`brightness`, `temperature`, `rgb`), `start_kelvin`, `end_kelvin`, `start_rgb` and `end_rgb` (RGB arrays such as `[255, 160, 80]`). Omitted fields take the scheduler defaults (09:00–17:00, 60 minutes, 6 steps, 40 %, linear, brightness only, **disabled**), not the values currently applied. `duration` is 0 to 15 minutes, or a multiple of 5 up to 120. `steps` is at most twice the duration in minutes, up to 60 (1 when `duration` is 0); if omitted, it is lowered to fit a short ramp. `temperature` needs both Kelvin endpoints and `rgb` needs both RGB endpoints. Set Kelvin endpoints only within the selected light's advertised range; groups use the range shared by all members.
 
 `title` replaces the schedule name; an empty string hides it. `hide` can contain `title`, `times` (start and end labels) or `status` (the *Disabled* label; the graph stays dimmed).
 
