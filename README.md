@@ -21,12 +21,11 @@ Requires Home Assistant 2026.12.0 or later.
 
 [![Open your Home Assistant instance and open this repository in the Marketplace.](https://my.home-assistant.io/badges/marketplace_repository.svg)](https://my.home-assistant.io/redirect/marketplace_repository/?owner=atulrnt&repository=ha-light-ramps&category=integration)
 
-To add the repository by hand:
+Or install it from Home Assistant:
 
-1. Go to **Settings → Marketplace** and select **Add from link**. Home Assistant asks you to connect a GitHub account if you have not done so yet.
-2. Enter `https://github.com/atulrnt/ha-light-ramps` and select **Add**.
-3. Open **Light Ramps** in the list and select **Install**.
-4. Restart Home Assistant if it asks you to.
+1. Go to **Settings → Marketplace** and search for **Light Ramps**.
+2. Open it and select **Install**.
+3. Restart Home Assistant if it asks you to.
 <!-- ha-marketplace:exclude-end -->
 
 ## Quick start
